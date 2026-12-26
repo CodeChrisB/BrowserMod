@@ -45,7 +45,7 @@ static const int MAX_TABS = 8;
 static const wchar_t* UA = L"Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
 
 struct Tab { ICoreWebView2Controller* c = nullptr; ICoreWebView2* v = nullptr; double zoom = ZOOM; bool loading = false;
-             bool mic = false, webcam = false, desktop = false; };  // real devices allowed since this page loaded; desktop user agent
+             bool mic = false, webcam = false, desktop = false, muted = false; };  // real devices allowed since this page loaded; desktop user agent
 struct Entry { std::wstring u, t; };
 
 static const vise_host_api_v1* g_host;
@@ -162,6 +162,26 @@ if(e.isContentEditable)return e.textContent?1:0;if(!e.value)return 0;if(e.tagNam
 return e.tagName=='INPUT'&&/^(text|search|url|tel|password|email|number)$/.test(e.type)?1:0},
 copy(cut){const s=this.sel();if(cut&&s)document.execCommand('delete');return s||(cut?'':location.href)},
 all(){const a=document.activeElement;if(this.ed(a)&&a.select)a.select();else document.execCommand('selectAll')}};)JS";
+
+// Video sites start every clip muted. Unmute the one that plays, until the user mutes one with the site's own button.
+// Chromium pauses a clip that is unmuted before the first click on the page, so wait for that click.
+static const wchar_t* SOUND_JS = LR"JS((()=>{const h=location.hostname;if(top!==window||!/(^|\.)(instagram|tiktok|youtube|facebook)\.com$/.test(h))return;
+let off=false,tap=0;const heard=new WeakSet(),tries=new WeakMap();
+const here=()=>/youtube|facebook/.test(h)?/^\/(shorts|watch|reel)/.test(location.pathname):true;
+const on=v=>{if(off||v.paused||!here()||!navigator.userActivation.hasBeenActive)return;if(!v.muted){heard.add(v);return}
+const r=v.getBoundingClientRect(),y=(r.top+r.bottom)/2,n=tries.get(v)||0;if(y<0||y>innerHeight||r.width<innerWidth/3||n>5)return;tries.set(v,n+1);heard.add(v);v.muted=false};
+const all=()=>document.querySelectorAll('video').forEach(on);
+addEventListener('pointerdown',()=>{tap=Date.now();setTimeout(all,700)},true);
+addEventListener('playing',e=>{if(e.target.tagName=='VIDEO')on(e.target)},true);
+addEventListener('volumechange',e=>{const v=e.target;if(v.tagName!='VIDEO')return;if(Date.now()-tap<600){if(!v.muted){off=false;heard.add(v)}else if(heard.has(v)&&!v.paused)off=true}else on(v)},true)})();)JS";
+
+// Instagram sizes a reel opened from a chat as 9:16 from its height. This phone is shorter than a real one, so the box
+// ends before the right edge and cuts off the buttons there: stretch such boxes to the whole width, same height.
+static const wchar_t* WIDE_JS = LR"JS((()=>{if(top!==window||!/(^|\.)instagram\.com$/.test(location.hostname))return;
+setInterval(()=>{const W=innerWidth;document.querySelectorAll('video').forEach(v=>{for(let e=v;e&&e!==document.body;e=e.parentElement){
+const a=e.getBoundingClientRect();if(a.width>W-3||a.width<W*.6||Math.abs(a.left)>2||a.height<innerHeight*.6)continue;
+const s=(k,x)=>e.style.setProperty(k,x,'important');s('width',W+'px');s('min-width',W+'px');s('max-width','none');
+if(Math.abs(e.getBoundingClientRect().height-a.height)>2)s('height',a.height+'px')}})},300)})();)JS";
 
 // Adds "GTA VI Phone Camera" and the game's sound to navigator.mediaDevices. Runs in every document before the
 // page's own code. It can only ask: the plugin takes the origin from WebView2 and the answer from the user.
@@ -447,7 +467,7 @@ static void setup_view(ICoreWebView2Controller* c, ICoreWebView2* v, RECT r, dou
         s->Release();
     }
     v->AddScriptToExecuteOnDocumentCreated(HELPERS, nullptr);
-    if (site) v->AddScriptToExecuteOnDocumentCreated(CAM_JS, nullptr);
+    if (site) { v->AddScriptToExecuteOnDocumentCreated(CAM_JS, nullptr); v->AddScriptToExecuteOnDocumentCreated(SOUND_JS, nullptr); v->AddScriptToExecuteOnDocumentCreated(WIDE_JS, nullptr); }
     // The host window never gets real focus (the game keeps it), so tell Chromium the page is focused:
     // otherwise no text cursor is drawn in input fields and selections are grey.
     v->CallDevToolsProtocolMethod(L"Emulation.setFocusEmulationEnabled", L"{\"enabled\":true}",
@@ -1182,6 +1202,18 @@ static void poll_typing() {
     }
 }
 
+// Like a real phone: only the open tab is heard, and only while the browser is open. Calls go on.
+static void tab_sound() {
+    for (int i = 0; i < (int)g_tabs.size(); i++) {
+        Tab* t = g_tabs[i];
+        bool call = t->mic || t->webcam;
+        for (auto& l : g_live) call |= l.t == t;
+        bool mute = !call && !(g_on && i == g_active);
+        winrt::com_ptr<ICoreWebView2_8> v;
+        if (mute != t->muted && SUCCEEDED(t->v->QueryInterface(IID_PPV_ARGS(v.put()))) && SUCCEEDED(v->put_IsMuted(mute))) t->muted = mute;
+    }
+}
+
 //////////////////////////////////////////////////////////// thread
 
 static FILETIME stamp(const std::wstring& path) {
@@ -1244,6 +1276,7 @@ static DWORD WINAPI ui_thread(void*) {
             FILETIME now = stamp(ipc);
             if (CompareFileTime(&now, &last) != 0) { last = now; read_ipc(ipc, false); }
             media_tick();
+            tab_sound();
             DWORD pid = 0; GetWindowThreadProcessId(GetForegroundWindow(), &pid);
             if (g_on && pid == GetCurrentProcessId()) poll_typing();
             else { g_rep.stop(); g_keys_known = false; }  // phone closed or another window in front
@@ -1273,7 +1306,7 @@ extern "C" __declspec(dllexport) vise_status vise_plugin_init(const vise_host_ap
     if (host->abi_major != 1) return 2;
     if (g_host) return 4;
     info->size = sizeof *info; info->abi_major = 1; info->abi_minor = 1;
-    info->name = {"browser", 7}; info->version = {"0.9.1", 5}; info->author = {"claude", 6};
+    info->name = {"browser", 7}; info->version = {"0.9.2", 5}; info->author = {"claude", 6};
     g_host = host;
     wchar_t p[MAX_PATH];
     HMODULE core = GetModuleHandleW(L"vise_core.dll");

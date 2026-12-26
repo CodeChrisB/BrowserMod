@@ -1,4 +1,4 @@
-REAL WEB BROWSER 0.9.1 for GTA VI (single player, VISE script + plugin)
+REAL WEB BROWSER 0.9.2 for GTA VI (single player, VISE script + plugin)
 =======================================================================
 
 A real web browser as an app on the in-game phone. Search, watch videos, read,
@@ -41,6 +41,14 @@ Copy, paste, all    Ctrl+C, X, V, A
 Leave a text field  Up / Down
 Close               Hold B / End
 Click a text field and type on your keyboard. Hold a key to repeat it.
+
+
+SOUND
+-----
+Instagram, TikTok, YouTube and Facebook start videos muted. After your first
+click on the page they play with sound. Mute one with the site's own button and
+it stays muted. On other sites, use the site's sound button.
+Only the open tab is heard, and only while the browser is open. Calls go on.
 
 
 CAMERA AND MICROPHONE

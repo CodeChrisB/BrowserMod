@@ -1,5 +1,5 @@
 --!strict
--- Real Web Browser 0.9.1: a real web browser on the in-game phone. Needs plugins\browser.asi of the same version.
+-- Real Web Browser 0.9.2: a real web browser on the in-game phone. Needs plugins\browser.asi of the same version.
 -- The plugin renders the address bar (690x120) and the page or menu below it (690x1086) into
 -- scripts/browser/bar_<n>.jpg and frame_<n>.jpg. This script shows the newest of each on the
 -- handset screen and sends input back through vise.storage key "ipc" (scripts/.data/browser.json),
