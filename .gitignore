@@ -1,0 +1,9 @@
+dist/
+reddit/
+*.obj
+*.exp
+*.exe
+*.asi
+plugin/browser.lib
+node_modules/
+__pycache__/
