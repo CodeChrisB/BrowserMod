@@ -24,6 +24,9 @@ try {
     await ev(tab, 'next()'); await sleep(500); check('the next clip has sound too', await ev(tab, '!v.muted&&!v.paused'));
     await tap('b'); check('the mute button mutes', await muted()); await ev(tab, 'next()'); await sleep(500); check('and the next clip stays muted', await muted());
     await tap('b'); check('the button turns it on again', !(await muted())); await ev(tab, 'next()'); await sleep(500); check('and the next clip has sound', !(await muted()));
+    await ev(tab, `document.body.insertAdjacentHTML('beforeend','<div style="height:900px"></div><video id=w style="width:100%;height:300px"></video>');w.srcObject=v.srcObject;w.muted=true;w.play();v.muted=false;0`); await sleep(500);
+    check('two clips play, the one on screen is heard', await ev(tab, '!v.muted&&w.muted&&!v.paused&&!w.paused'));
+    await ev(tab, 'w.scrollIntoView({block:"center"});v.muted=false;0'); await sleep(500); check('scrolled: only the new one is heard', await ev(tab, 'v.muted&&!w.muted'), await ev(tab, '[v.muted,w.muted]'));
     await go('http://other.test/'); await tap('p'); check('other sites are left alone', await muted());
 } catch (e) { check('run', false, String(e.stack)); }
 fs.writeFileSync(at('stop'), ''); await Promise.race([new Promise(r => host.on('exit', r)), sleep(8000)]); if (host.exitCode === null) host.kill();

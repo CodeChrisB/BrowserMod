@@ -1,5 +1,5 @@
 --!strict
--- Real Web Browser 0.9.2: a real web browser on the in-game phone. Needs plugins\browser.asi of the same version.
+-- Real Web Browser 0.9.6: a real web browser on the in-game phone. Needs plugins\browser.asi of the same version.
 -- The plugin renders the address bar (690x120) and the page or menu below it (690x1086) into
 -- scripts/browser/bar_<n>.jpg and frame_<n>.jpg. This script shows the newest of each on the
 -- handset screen and sends input back through vise.storage key "ipc" (scripts/.data/browser.json),
@@ -7,12 +7,12 @@
 --
 -- Controls: cursor = left stick / D-pad / arrows (speeds up while held), click = A / Enter,
 -- select text = hold A and move, scroll = right stick / PgUp PgDn, zoom = LB / RB,
--- back = B / Backspace (outside text fields), menu (tabs, bookmarks, history) = Y / Home,
--- reload = F5, close = hold B / End. Typing and Ctrl shortcuts are handled by the plugin; while you type, the
+-- back = B / Backspace (outside text fields), menu (tabs, bookmarks, history) = Y (tap) / Home,
+-- reload = F5, close = hold B / End, put the phone away and keep the browser running = hold Y (pad or keyboard). Typing and Ctrl shortcuts are handled by the plugin; while you type, the
 -- arrows move the text cursor (plugin event "browser_keys") until Up / Down leaves the field.
 --
--- Webcam for websites: the plugin sends the picture of the phone's own Camera app. This script tells it when
--- that app is open and shows a red sign on the screen while a website uses the camera or a microphone.
+-- Webcam for websites: the plugin sends the game picture. This script tells it when the phone's Camera app is open
+-- and shows a red sign on the screen while a website uses the camera or a microphone.
 
 local N = vise.native
 local gameui = vise.gameui
@@ -54,8 +54,11 @@ local next_poll = 0
 local cx, cy = W / 2, H / 2
 local move_held = 0
 local b_held = 0
+local y_held, y_pad = 0, false -- math.huge = done, wait for the release
+local put_away: any = nil -- { i, at0 }: presses the game's buttons that put the phone away
 local a_down: any = nil -- while A is held: { x, y, dragging, next_drag, skip }
 local scroll_acc = 0
+local swipe_dir, swipe_at = 0, 0 -- right stick as a swipe (reels, Shorts): one per push, repeats while held
 local text_arrows = 0 -- arrow keys the text field uses: 1 = left and right, 2 = up, 4 = down
 local arrow_moves: { [string]: boolean } = {} -- held arrow keys: does it move the phone cursor? Decided when pressed
 
@@ -67,8 +70,10 @@ local dirty = true
 
 -- What websites use right now (plugin event, repeated every second while anything is on)
 local live = { cam = false, mic = false, at = 0 }
-local cell_cam, cell_failed = false, false
+local cell_cam = false
+local cell_lens = ""
 
+local reopen: () -> () = function() end -- set below
 local function log(s: string) vise.log("browser: " .. s) end
 local function native(name: string, sig: string, ...: any): any return N.call(name, sig, ...) end
 local function valid(e: any): boolean return type(e) == "string" and N.handle_valid(e) end
@@ -211,17 +216,36 @@ vise.events.on("browser_keys", function(p: any)
     if type(p) == "table" and type(p.arrows) == "number" then text_arrows = p.arrows end
 end)
 
+-- The website gets the whole game picture ("GTA VI Gameplay"), also with the phone put away. While the phone's Camera app
+-- is open it gets that app's picture. The player opens it: VISE cannot open stock apps.
+-- Seen in the game 2026-12-27: phone state 13 = back camera, 14 = selfie camera, and phone.is_open() stays true in both.
+-- MOBILE::_IS_CELL_CAM_ACTIVE_FOR_PED and the other CELL_CAM natives always say "no" for this app.
+local trip: any = nil -- camera open and the browser comes back afterwards: { t, off (since when the camera is gone), back }
+
+local function phone_camera(): string? -- "back", "selfie" or nil = the Camera app is not open
+    local ped = native("PLAYER::PLAYER_PED_ID", "->h")
+    if not valid(ped) then return nil end
+    local ok, state = pcall(native, "MOBILE::_GET_MOBILE_PHONE_STATE_FOR_PED", "h->i32", ped)
+    return if not ok then nil elseif state == 13 then "back" elseif state == 14 then "selfie" else nil
+end
+
+local function camera_trip(dt: number, on: boolean)
+    local c = trip
+    c.t += dt
+    if on then c.off, c.back = nil, false; return end
+    if not c.back then
+        c.off = c.off or c.t
+        if c.t - c.off > 0.4 then c.back, c.t = true, 0 end
+    -- leaving the camera can put the phone away: then the browser returns when the phone is taken out again
+    elseif phone.is_open() then trip = nil; if not open then reopen() end
+    elseif c.t > 30 then trip = nil end
+end
+
 local function webcam(t: number)
     if t - live.at > 5 then live.cam, live.mic = false, false end -- plugin gone
-    local now = false
-    if live.cam and not cell_failed then
-        local ped = native("PLAYER::PLAYER_PED_ID", "->h")
-        if valid(ped) then
-            local ok, on = pcall(native, "MOBILE::_IS_CELL_CAM_ACTIVE_FOR_PED", "h->b", ped)
-            if not ok then cell_failed = true; log("phone camera state unavailable: " .. tostring(on)) end
-            now = ok and on == true
-        end
-    end
+    local lens = if live.cam then phone_camera() else nil
+    local now = lens ~= nil
+    if lens ~= nil and lens ~= cell_lens then cell_lens = lens; log("website sees the phone camera: " .. lens) end
     if now ~= cell_cam then cell_cam, dirty = now, true end
 end
 
@@ -231,6 +255,45 @@ local function live_sign()
     make_white()
     if white == nil then return end
     native(SPRITE, SPRITE_SIG, white, vise.joaat("browser_white"), 0.02, 0.035, 0.0125, 0.0222, 0, 224, 43, 43, 255, 0, 0, 1, 1)
+end
+
+-- "LEAVE & KEEP BROWSER  HOLD [Y]" above the game's own button hints, with a bar that fills while Y is held
+local HOLD_Y = 0.8
+local HINT_W, HINT_H, HINT_RIGHT, HINT_Y = 273, 40, 1880, 881 -- on a 1920x1080 screen
+local hint: string? = nil
+local function leave_hint()
+    if hint == nil then
+        local ok, k = pcall(gameui.picture_load, "browser/leave.png", "browser_leave")
+        hint = if ok and type(k) == "string" then k else nil
+    end
+    if hint == nil then return end
+    native(SPRITE, SPRITE_SIG, hint, vise.joaat("browser_leave"), (HINT_RIGHT - HINT_W / 2) / 1920, HINT_Y / 1080,
+        HINT_W / 1920, HINT_H / 1080, 0, 255, 255, 255, 255, 0, 0, 1, 1)
+    make_white()
+    if white == nil or y_held <= 0.1 or y_held == math.huge then return end
+    local w = HINT_W * math.min(1, y_held / HOLD_Y)
+    native(SPRITE, SPRITE_SIG, white, vise.joaat("browser_white"), (HINT_RIGHT - HINT_W + w / 2) / 1920,
+        (HINT_Y + HINT_H / 2 + 2) / 1080, w / 1920, 4 / 1080, 0, 255, 255, 255, 255, 0, 0, 1, 1)
+end
+
+-- After "hold Y": VISE has no call for it, so press what the player would. The log tells which one worked.
+local AWAY = { "INPUT_GAME_MENU_CANCEL", "INPUT_FRONTEND_CANCEL", "INPUT_PHONE" }
+local function phone_away(t: number)
+    local p = put_away
+    if #leaving > 0 or t < block_until then return end
+    if not phone.is_open() then
+        log("phone put away with " .. (AWAY[p.i] or "nothing"))
+        put_away = nil
+    elseif p.i > 0 and t < p.at0 + 0.1 then
+        for pad_no = 0, 2 do native("PAD::SET_CONTROL_VALUE_NEXT_FRAME", "i32,u32,f32->b", pad_no, vise.joaat(AWAY[p.i]), 1) end
+    elseif p.i > 0 and t < p.at0 + 1 then
+        return
+    elseif p.i == #AWAY then
+        log("phone stays open")
+        put_away = nil
+    else
+        p.i, p.at0 = p.i + 1, t
+    end
 end
 
 ------------------------------------------------------------ open / close / input
@@ -255,10 +318,13 @@ local function open_app()
     open, lost_at, dirty = true, nil, true
     text_arrows = 0
     b_held = math.huge -- the button that opened us does nothing
+    y_held, put_away = math.huge, nil
     a_down = { x = 0, y = 0, dragging = false, next_drag = 0, skip = true }
     hold_home(true)
     log("opened")
 end
+
+reopen = open_app
 
 local input = vise.input
 local function key(k: string): boolean local ok, d = pcall(input.just_pressed, k) return ok and d == true end
@@ -289,6 +355,14 @@ local function read_input(dt: number)
     scroll_acc += ry * math.abs(ry) * SCROLL * dt
     if key("PAGEDOWN") then scroll_acc += H * 0.8 end
     if key("PAGEUP") then scroll_acc -= H * 0.8 end
+    local dir = if ry > 0.5 then 1 elseif ry < -0.5 then -1 elseif math.abs(ry) < 0.3 then 0 else swipe_dir
+    local now = vise.time.clock()
+    if dir ~= 0 and (dir ~= swipe_dir or now >= swipe_at) then
+        swipe_at = now + (if dir ~= swipe_dir then 0.8 else 0.5)
+        send(`swipe {dir}`)
+    end
+    swipe_dir = dir
+    if key("PAGEDOWN") then send("swipe 1") elseif key("PAGEUP") then send("swipe -1") end
     if math.abs(scroll_acc) >= 40 then send(`scroll {math.floor(scroll_acc)} {math.floor(cx)} {math.floor(cy)}`); scroll_acc = 0 end
 
     local px, py = math.floor(cx), math.floor(cy)
@@ -312,9 +386,23 @@ local function read_input(dt: number)
     if key("RETURN") then send(`enter {px} {py}`) end
     if pad("RB") then send("zoom 1") end
     if pad("LB") then send("zoom -1") end
-    if pad("Y") or key("HOME") then send("home") end
+    if key("HOME") then send("home") end
     if key("F5") then send("reload") end
     if key("END") then return close("End") end
+    -- Y: tap = menu (pad only, it is a letter on the keyboard), hold = leave
+    local on_pad, on_key = pdown("Y"), kdown("Y")
+    if on_pad or on_key then
+        y_held += dt
+        y_pad = on_pad
+        if y_held >= HOLD_Y and y_held ~= math.huge then
+            if on_key then send("untype") end -- a text field got one y
+            put_away = { i = 0, at0 = 0 }
+            return close("hold Y")
+        end
+    else
+        if y_pad and y_held > 0 and y_held < 0.5 then send("home") end
+        y_held, y_pad = 0, false
+    end
     -- B: tap = back, hold = close
     if pdown("B") then
         if b_held ~= math.huge then b_held += dt end
@@ -328,6 +416,15 @@ end
 local function tick(dt: number)
     local t = vise.time.clock()
     if N.available() then webcam(t) end
+    if N.available() and (open or trip ~= nil or live.cam) then
+        local on = phone_camera() ~= nil
+        if on and trip == nil then trip = { t = 0, back = false } end
+        if open and on then close("phone camera") end -- never block the game's buttons in the camera: nobody could leave it
+        if trip ~= nil then
+            local ok, why = pcall(camera_trip, dt, on)
+            if not ok then trip = nil; log("camera: " .. tostring(why)) end
+        end
+    end
     flush()
     if tile == nil then
         if t >= next_try then
@@ -345,7 +442,8 @@ local function tick(dt: number)
     if open or t < block_until then
         for _, c in BLOCK do native("PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 0, c, false) end
     end
-    if fresh then free_screens(); live_sign() end
+    if fresh then free_screens(); live_sign(); if open then leave_hint() end end
+    if put_away ~= nil then phone_away(t) end
     local taps = phone.app_poll(tile)
     if not open then
         if #leaving == 0 then release(page, 0); release(bar, 0) end

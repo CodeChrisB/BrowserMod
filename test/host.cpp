@@ -1,6 +1,6 @@
 // Fake VISE host: loads browser.asi outside the game, runs N ms; drive it by writing scripts\.data\browser.json yourself.
 //   host.exe <asi> <ms> [game]   game = also a fake game: a 1920x1080 window behind everything, 1 pixel on the screen (red | green square
-// with a moving bar | blue) and a very quiet 3000 Hz tone, for test\camera_test.mjs.
+// with a moving bar | blue) and a very quiet 19 kHz tone (nobody hears it), for test\camera_test.mjs.
 // Fake keyboard: if there is a file "keys", the plugin sees exactly the virtual key numbers in it as held (the real
 // keyboard is never read or touched); "0" in it = another window is in front.
 // A file called "stop" in the current directory ends it early.
@@ -46,7 +46,7 @@ static DWORD WINAPI game_tone(void*) {
     for (;; Sleep(5)) {
         c->GetCurrentPadding(&pad);
         if (size == pad || FAILED(r->GetBuffer(size - pad, &p))) continue;
-        for (UINT32 i = 0; i < size - pad; i++, ph += 3000 * 6.283185307 / 48000) ((float*)p)[2 * i] = ((float*)p)[2 * i + 1] = 0.001f * (float)sin(ph);
+        for (UINT32 i = 0; i < size - pad; i++, ph += 19000 * 6.283185307 / 48000) ((float*)p)[2 * i] = ((float*)p)[2 * i + 1] = 0.001f * (float)sin(ph);
         r->ReleaseBuffer(size - pad, 0);
     }
 }
@@ -57,6 +57,13 @@ static HWND WINAPI fake_front() {  // the plugin asks for the front window once 
         if (FILE* f = fopen("keys", "r")) { bool k[256]{}; for (int v; fscanf(f, "%d", &v) == 1;) k[v & 255] = true; fclose(f); memcpy(g_keys, k, sizeof k); } }
     return g_keys[0] ? GetShellWindow() : g_front;
 }
+// Fake controller in slot 1: file "pad" = "<buttons> <left stick x>"; the plugin finds it as xinput1_4.dll.
+extern "C" __declspec(dllexport) DWORD WINAPI XInputGetState(DWORD i, BYTE* s) {
+    int b = 0, x = 0; FILE* f = i == 1 ? fopen("pad", "r") : nullptr;
+    if (!f) return ERROR_DEVICE_NOT_CONNECTED;
+    fscanf(f, "%d %d", &b, &x); fclose(f); *(WORD*)(s + 4) = (WORD)b; *(SHORT*)(s + 8) = (SHORT)x; return 0;
+}
+static HMODULE WINAPI fake_module(LPCWSTR n) { return GetModuleHandleW(n && !lstrcmpiW(n, L"xinput1_4.dll") ? nullptr : n); }
 static SHORT WINAPI fake_key(int vk) { return g_keys[vk & 255] ? (SHORT)0x8000 : 0; }
 static void patch(HMODULE m, const char* name, void* fn) {  // the import table of the plugin only
     auto b = (BYTE*)m; auto nt = (IMAGE_NT_HEADERS*)(b + ((IMAGE_DOS_HEADER*)b)->e_lfanew);
@@ -72,7 +79,7 @@ int main(int argc, char** argv) {
     if (!m) { printf("load failed %lu\n", GetLastError()); return 1; }
     if (GetFileAttributesA("keys") != INVALID_FILE_ATTRIBUTES) {
         g_front = CreateWindowA("STATIC", "", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
-        patch(m, "GetAsyncKeyState", (void*)fake_key); patch(m, "GetForegroundWindow", (void*)fake_front);
+        patch(m, "GetAsyncKeyState", (void*)fake_key); patch(m, "GetModuleHandleW", (void*)fake_module); patch(m, "GetForegroundWindow", (void*)fake_front);
     }
     auto init = (int (*)(host*, void*))GetProcAddress(m, "vise_plugin_init");
     auto shut = (void (*)(host*))GetProcAddress(m, "vise_plugin_shutdown");

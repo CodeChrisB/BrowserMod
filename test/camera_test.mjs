@@ -14,8 +14,8 @@ async function look(track,ms){const r=new MediaStreamTrackProcessor({track}).rea
  while(performance.now()-t0<ms){const {value:f,done}=await r.read();if(done)break;n++;c.drawImage(f,0,0);f.close();const at=(x,y)=>[...c.getImageData(x,y,1,1).data].slice(0,3).join();px={left:at(100,360),centre:at(640,100),right:at(1200,360),l2:at(285,100),r2:at(995,100)};
   const row=c.getImageData(280,360,720,1).data;let i=0;while(i<720&&row[i*4]<200)i++;bars.add(i)}r.cancel();return {fps:+(n/ms*1000).toFixed(1),moving:bars.size,...px}}
 async function hear(track,ms){const r=new MediaStreamTrackProcessor({track}).readable.getReader(),x=[];const t0=performance.now();while(performance.now()-t0<ms){const {value:d,done}=await r.read();if(done)break;const b=new Float32Array(d.numberOfFrames);d.copyTo(b,{planeIndex:0,format:'f32-planar'});x.push(...b);d.close()}r.cancel();
- const y=x.slice(-48000);return {n:x.length,rate:Math.round(x.length/ms*1000),game:+amp(y,3000).toFixed(6),voice1000:+amp(y,1000).toFixed(6)}}
-function voice(){const a=new AudioContext(),o=a.createOscillator(),g=a.createGain();o.frequency.value=1000;g.gain.value=.001;o.connect(g).connect(a.destination);o.start();return a}
+ const y=x.slice(-48000);return {n:x.length,rate:Math.round(x.length/ms*1000),game:+amp(y,19000).toFixed(6),voice1000:+amp(y,20000).toFixed(6)}}
+function voice(){const a=new AudioContext(),o=a.createOscillator(),g=a.createGain();o.frequency.value=20000;g.gain.value=.001;o.connect(g).connect(a.destination);o.start();return a}
 </script>`;
 const server = http.createServer((q, s) => { s.setHeader('content-type', 'text/html');
     s.end(q.url == '/frame' ? `<iframe id=f allow="camera;microphone" src="http://127.0.0.1:${PORT}/"></iframe>` : PAGE); }).listen(PORT);
@@ -48,7 +48,7 @@ try {
     let d = await tab.ev(`navigator.mediaDevices.enumerateDevices().then(l=>l.map(x=>x.kind+':'+x.label))`);
     check('before permission: no names', !JSON.stringify(d).includes('GTA'), d);
     await tab.ev(`(window.p1=navigator.mediaDevices.getUserMedia({video:true}).then(s=>{window.s=s;return 'got'},e=>e.name),0)`); await sleep(800);
-    check('question in the bar', (await asked()).includes('phone camera'), await asked()); await bar.shot('ask.png');
+    check('question in the bar', (await asked()).includes('gameplay picture'), await asked()); await bar.shot('ask.png');
     check('nothing granted while asking', await tab.ev(`typeof s`) == 'undefined');
     await press('no'); check('block', await tab.ev('p1') == 'NotAllowedError'); check('question gone', await asked() === '');
     check('block is remembered', await tab.ev(`navigator.mediaDevices.getUserMedia({video:true}).then(()=>'got',e=>e.name)`) == 'NotAllowedError');
@@ -59,19 +59,20 @@ try {
     await tab.ev(`(window.p1=navigator.mediaDevices.getUserMedia({video:{width:{ideal:1280},frameRate:30}}).then(s=>{window.s=s;return 'got'},e=>e.name),0)`); await press('ok');
     check('allow', await tab.ev('p1') == 'got');
     check('track looks like a device', true, await tab.ev(`(()=>{const t=s.getVideoTracks()[0];return {label:t.label,...t.getSettings()}})()`));
-    let l = await tab.ev(`look(s.getVideoTracks()[0],2500)`); check('camera app closed: card, few fps', l.fps < 4 && l.left == '16,19,23', l);
+    let l = await tab.ev(`look(s.getVideoTracks()[0],2500)`); check('whole game picture', l.fps > 27 && l.left == '255,0,0' && l.right == '0,0,255' && l.centre == '0,128,0', l);
+    ipc(null, { active: false }); await sleep(1500); l = await tab.ev(`look(s.getVideoTracks()[0],3000)`); check('phone put away: stream goes on', l.fps > 27 && l.left == '255,0,0' && l.right == '0,0,255', l);
     ipc(null, { cam: true, active: false }); await sleep(1500);   // browser closed on the phone, Camera app opened
     l = await tab.ev(`look(s.getVideoTracks()[0],5000)`);
     check('picture while the browser is closed', l.fps > 27 && l.moving > 30, l); check('only the square is sent', l.left == '0,0,0' && l.right == '0,0,0' && l.l2 == l.centre && l.r2 == l.centre && l.centre == '0,128,0', l.centre);
     l = await tab.ev(`(async()=>{const a=new RTCPeerConnection,b=new RTCPeerConnection;a.onicecandidate=e=>b.addIceCandidate(e.candidate);b.onicecandidate=e=>a.addIceCandidate(e.candidate);s.getTracks().forEach(t=>a.addTrack(t,s));await a.setLocalDescription();await b.setRemoteDescription(a.localDescription);await b.setLocalDescription();await a.setRemoteDescription(b.localDescription);await new Promise(r=>setTimeout(r,6000));let o;(await b.getStats()).forEach(x=>{if(x.type=='inbound-rtp')o={fps:x.framesPerSecond,w:x.frameWidth,h:x.frameHeight}});a.close();b.close();return o})()`);
     check('video call (WebRTC on this PC) with the browser closed', l.fps > 25 && l.w > 300, l);
     check('event for Luau', log().includes('browser_live {"cam":true')); ipc(null, { active: true }); await sleep(500); await bar.shot('live.png'); check('sign in the bar', await bar.ev('r.textContent') == 'CAM');
-    d = await tab.ev(`navigator.mediaDevices.enumerateDevices().then(l=>l.map(x=>x.kind+':'+x.label))`); check('device list after permission', d[0] == 'videoinput:GTA VI Phone Camera', d);
+    d = await tab.ev(`navigator.mediaDevices.enumerateDevices().then(l=>l.map(x=>x.kind+':'+x.label))`); check('device list after permission', d.filter(x => x.startsWith('video')).join() == 'videoinput:GTA VI Gameplay', d);
     check('impossible size', (await tab.ev(`navigator.mediaDevices.getUserMedia({video:{width:{exact:4000}}}).then(()=>'got',e=>e.name)`)) == 'OverconstrainedError');
     check('clone keeps it alive, stop ends it', JSON.stringify(await tab.ev(`(async()=>{const c=s.clone();s.getTracks()[0].stop();const a=(await look(c.getVideoTracks()[0],1000)).fps>20;c.getTracks()[0].stop();return [a,c.getTracks()[0].readyState]})()`)) == '[true,"ended"]'); await sleep(1300);
     check('sign off', await bar.ev('r.textContent') === '');
-    await menu.ev(`P('cam\\tscreen')`); await sleep(300); await tab.ev(`(navigator.mediaDevices.getUserMedia({video:true}).then(x=>{window.s=x}))`); await sleep(1200);
-    l = await tab.ev(`look(s.getVideoTracks()[0],2000)`); check('whole screen', l.left == '255,0,0' && l.right == '0,0,255' && l.fps > 27, l);
+    ipc(null, { cam: false }); await tab.ev(`(navigator.mediaDevices.getUserMedia({video:true}).then(x=>{window.s=x}))`); await sleep(1200);
+    l = await tab.ev(`look(s.getVideoTracks()[0],2000)`); check('second time', l.left == '255,0,0' && l.right == '0,0,255' && l.fps > 27, l);
     await tab.ev(`s.getTracks().forEach(t=>t.stop())`); await menu.ev(`P('cam\\tphone')`); await sleep(300);
 
     // sound
@@ -81,13 +82,18 @@ try {
     h = await tab.ev(`hear(g.getAudioTracks()[0],3000)`); check('game audio without the voice (no echo)', h.game > 5e-5 && h.voice1000 < h.game / 100, h);
     ipc(null, { active: false }); await sleep(500); h = await tab.ev(`hear(g.getAudioTracks()[0],3000)`); check('same with the browser closed', h.game > 5e-5 && h.voice1000 < h.game / 100, h); ipc(null, { active: true });
     await tab.ev(`(vo.close(),g.getTracks()[0].stop())`);
+    const share = c => tab.ev(`navigator.mediaDevices.getDisplayMedia(${c}).then(x=>{window.d=x;return x.getTracks().map(t=>t.kind+':'+t.label).join()},e=>e.name)`);
+    const got = await share('{video:true,audio:true}'); check('share the screen: gameplay with sound, no new question', got.split(',').sort().join() == 'audio:GTA VI Game Audio,video:GTA VI Gameplay', got);
+    ipc(null, { active: false, cam: false }); await sleep(1500);
+    const [sv, sa] = await Promise.all([tab.ev(`look(d.getVideoTracks()[0],2500)`), tab.ev(`hear(d.getAudioTracks()[0],2500)`)]); check('shared with the phone put away', sv.fps > 25 && sv.left == '255,0,0' && sv.right == '0,0,255' && sa.game > 5e-5, [sv, sa]);
+    ipc(null, { active: true }); await tab.ev(`d.getTracks().forEach(t=>t.stop())`); check('site wants no sound: picture only', await share('{video:true}') == 'video:GTA VI Gameplay'); await tab.ev(`d.getTracks().forEach(t=>t.stop())`);
     await menu.ev(`P('aud\\tmix')`); await sleep(300); await tab.ev(`(window.p1=navigator.mediaDevices.getUserMedia({audio:true}).then(s=>{window.g=s;return 'got'},e=>e.name+e.message),0)`); await sleep(700); check('question for the real microphone', (await asked()).includes('REAL microphone'), await asked()); await press('ok');
     check('mix', await tab.ev('p1') == 'got', await tab.ev(`g.getAudioTracks()[0].label`)); h = await tab.ev(`hear(g.getAudioTracks()[0],2500)`); check('mix has the game in it', h.game > 5e-5, h); await tab.ev(`g.getTracks()[0].stop()`);
     await menu.ev(`P('aud\\tsite')`); await sleep(300); check('real microphone passes through', true, await tab.ev(`navigator.mediaDevices.getUserMedia({audio:true}).then(s=>{const l=s.getTracks()[0].label;s.getTracks()[0].stop();return l},e=>e.name)`));
     d = await tab.ev(`navigator.mediaDevices.enumerateDevices().then(l=>l.map(x=>x.kind+':'+x.label))`); console.log('     devices', JSON.stringify(d));
     const real = d.find(x => /^audioinput:Fake/.test(x) && !/Default/.test(x))?.slice(11); await menu.ev(`P('aud\\tmic:${real?.replace('1', '2')}')`); await sleep(300);
     check('microphone chosen in the menu', true, await tab.ev(`navigator.mediaDevices.getUserMedia({audio:true}).then(s=>{const l=s.getTracks()[0].label;s.getTracks()[0].stop();return l},e=>e.name)`)); await menu.ev(`P('aud\\tsite')`); await sleep(300);
-    check('screen sharing refused', /ERR|NotAllowed/.test(await tab.ev(`navigator.mediaDevices.getDisplayMedia({video:true}).then(()=>'got',e=>e.name)`)));
+    check('the real screen is never shared', /NotAllowed/.test(await tab.ev(`(()=>{const f=document.createElement('iframe');document.body.append(f);const m=f.contentWindow.navigator.mediaDevices,g=Object.getPrototypeOf(m).getDisplayMedia;return (/native/.test(g)?g.call(m,{video:true}):Promise.reject({name:'NotAllowed: ours'})).then(()=>'got',e=>e.name)})()`)));
     await menu.ev(`P('cam\\toff')`); await sleep(300); await tab.ev(`(window.p1=navigator.mediaDevices.getUserMedia({video:true}).then(()=>'got',e=>e.name),0)`); await sleep(700); check('real webcam asks separately', (await asked()).includes('REAL webcam'), await asked()); await press('no'); check('real webcam blocked', await tab.ev('p1') == 'NotAllowedError'); await menu.ev(`P('cam\\tphone')`); await sleep(300);
 
     // iframe from another origin
@@ -98,8 +104,11 @@ try {
     else check('iframe target', false);
     if (process.argv[3]) { ipc(null, { active: true }); await menu.ev(`P('menu')`); await sleep(1200); v = await all(); await v.find(x => x.kind == 'menu').shot('menu2.png'); }
     // unload while everything runs (hot reload, game exit)
-    await menu.ev(`P('go\\thttp://localhost:${PORT}/')`); await sleep(1500); await menu.ev(`P('aud\\tgame')`); await sleep(300); ipc(null, { cam: true });
+    await menu.ev(`P('go\\thttp://127.0.0.1:${PORT}/')`); await sleep(1200); await menu.ev(`P('go\\thttp://localhost:${PORT}/')`); await sleep(1500); await menu.ev(`P('aud\\tgame')`); await sleep(300); ipc(null, { cam: true });
     await tab.ev(`navigator.mediaDevices.getUserMedia({video:true,audio:true}).then(x=>{window.s=x})`); await sleep(1000);
+    const pages = async () => (await targets()).filter(t => t.type == 'page' && t.url.startsWith('http')).map(t => new URL(t.url).hostname).sort().join(), live = () => tab.ev(`location.hostname+' '+s.getVideoTracks()[0].readyState`);
+    await menu.ev(`P('go\\thttp://127.0.0.1:${PORT}/')`); await sleep(1500); check('other site during a call: new tab, call goes on', await pages() == '127.0.0.1,localhost' && await live() == 'localhost live', await pages());
+    await menu.ev(`P('tab\\t0')`); await sleep(300); await tab.ev(`(history.back(),0)`); await sleep(1500); check('back during a call: the same', await pages() == '127.0.0.1,127.0.0.1,localhost' && await live() == 'localhost live', await pages());
     fs.writeFileSync(path.join(dir, 'stop'), ''); await Promise.race([new Promise(r => host.on('exit', r)), sleep(10000)]);
     check('clean unload while live', host.exitCode === 0 && log().includes('shutdown ok'), host.exitCode);
 } catch (e) { check('run', false, String(e.stack)); }

@@ -8,7 +8,7 @@ cpp = R / "plugin/browser.cpp"
 assert f"REAL WEB BROWSER {v} " in (R / "README.txt").read_text("utf8"), "README.txt has another version"
 assert f'info->version = {{"{v}"' in cpp.read_text("utf8"), "browser.cpp has another version"
 assert asi.stat().st_mtime > cpp.stat().st_mtime, "browser.asi is older than its source: build first"
-files = {"README.txt": R / "README.txt", "scripts/browser.luau": lua, "scripts/browser/icon.png": R / "scripts/browser/icon.png",
+files = {"README.txt": R / "README.txt", "scripts/browser.luau": lua, "scripts/browser/icon.png": R / "scripts/browser/icon.png", "scripts/browser/leave.png": R / "scripts/browser/leave.png",
          "plugins/browser.asi": asi, "WebView2-LICENSE.txt": R / "plugin/WebView2-LICENSE.txt"}
 (R / "dist").mkdir(exist_ok=True)
 out = R / f"dist/RealWebBrowser-{v}.zip"
