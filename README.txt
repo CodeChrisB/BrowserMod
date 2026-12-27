@@ -104,3 +104,5 @@ the "browser_data" folder.
 This is an unofficial fan project. It is not made or supported by Rockstar
 Games, Google or Microsoft. The icon is modelled on the Chrome logo, a
 trademark of Google; the browser itself runs on Microsoft Edge WebView2.
+
+Discord Username is same as here codechrisb, treat this is verification
