@@ -29,7 +29,7 @@ try {
     await ev(bar, `P('go\\thttp://localhost:${PORT}/')`); await sleep(1500);
     // Taps like the phone's cursor (CSS px * 1.75, below the 120 px bar).
     const tap = async (t, sel) => { const r = await ev(t, `(()=>{const r=document.querySelector('${sel}').getBoundingClientRect();return [r.x+r.width/3,r.y+r.height/2]})()`); cmd(`click ${Math.round(r[0] * 1.75)} ${Math.round(r[1] * 1.75 + 120)}`); await sleep(1100); };
-    const open = () => ev(roll, `document.querySelector('h2')?.textContent=='Camera roll'&&bar?1:document.querySelector('h2')?.textContent`).catch(() => ''), title = () => ev(bar, 'last.host');
+    const open = () => ev(roll, `document.querySelector('h2')?.firstChild.textContent=='Camera roll'&&bar?1:document.querySelector('h2')?.firstChild.textContent`).catch(() => ''), title = () => ev(bar, 'last.host');
     await tap(tab, '#a'); await sleep(600);
     check('the file input opens the camera roll', await title() == 'Camera roll', await title());
     check('all good photos, newest first, broken files left out', eq(await ev(roll, `D.n`), [4, 3, 2, 1, 0].map(i => `GTA_GA811_${i}.jpg`)), await ev(roll, 'D.n'));

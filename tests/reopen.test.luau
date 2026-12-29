@@ -53,6 +53,23 @@ T.test("reported as away, but in use: opens and stays; really away: closes", fun
     vise.events.emit("fake_away", { on = false })
 end)
 
+T.test("VISE drops the press: the game's own press event opens the app", function()
+    local function press(id: number, away: boolean): number
+        fresh(9)
+        vise.events.emit("fake_away", { on = away }); T.wait(200)
+        local n = T.log_count("opened")
+        vise.events.emit("phone_tile", { id = id }); T.wait(300)
+        return T.log_count("opened") - n
+    end
+    T.wait(1000)
+    T.equal(press(8, true), 0) -- another app's tile
+    T.equal(press(7, false), 0) -- VISE is fine: it reports the press itself
+    T.equal(press(7, true) > 0, true)
+    T.equal(press(7, true), 0) -- already open
+    fresh(-1); T.wait(200)
+    vise.events.emit("fake_away", { on = false }); T.wait(500)
+end)
+
 T.test("Back on the hub closes the app, and the tile opens it again", function()
     fresh(9)
     T.wait(6000)

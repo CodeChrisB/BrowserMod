@@ -42,11 +42,12 @@ static DWORD WINAPI game_tone(void*) {
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void**)&e)) || FAILED(e->GetDefaultAudioEndpoint(eRender, eConsole, &d)) ||
         FAILED(d->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&c)) || FAILED(c->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, 1000000, 0, &f, nullptr)) ||
         FAILED(c->GetService(__uuidof(IAudioRenderClient), (void**)&r))) { printf("no sound device\n"); return 1; }
+    double hz = getenv("HOST_TONE") ? atof(getenv("HOST_TONE")) : 19000;  // nobody hears it
     c->GetBufferSize(&size); c->Start();
     for (;; Sleep(5)) {
         c->GetCurrentPadding(&pad);
         if (size == pad || FAILED(r->GetBuffer(size - pad, &p))) continue;
-        for (UINT32 i = 0; i < size - pad; i++, ph += 19000 * 6.283185307 / 48000) ((float*)p)[2 * i] = ((float*)p)[2 * i + 1] = 0.001f * (float)sin(ph);
+        for (UINT32 i = 0; i < size - pad; i++, ph += hz * 6.283185307 / 48000) ((float*)p)[2 * i] = ((float*)p)[2 * i + 1] = 0.001f * (float)sin(ph);
         r->ReleaseBuffer(size - pad, 0);
     }
 }

@@ -2,8 +2,9 @@
 //   cl /nologo /std:c++20 /EHsc mouse_test.cpp user32.lib && mouse_test.exe
 #include "../plugin/mouse.h"
 #include <cstdio>
+#include <initializer_list>
 static int moved, wheel, raw[2], msgs[2];
-static void take(RAWINPUT* r) { if (r->header.dwType == RIM_TYPEKEYBOARD && !(r->data.keyboard.Flags & RI_KEY_BREAK)) { int k = r->data.keyboard.VKey - VK_F23; if (k == 0 || k == 1) raw[k]++; } if (r->header.dwType == RIM_TYPEMOUSE) { moved += abs(r->data.mouse.lLastX); if (r->data.mouse.usButtonFlags & RI_MOUSE_WHEEL) wheel++; } }
+static void take(RAWINPUT* r) { if (r->header.dwType == RIM_TYPEKEYBOARD && !(r->data.keyboard.Flags & RI_KEY_BREAK)) { int k = r->data.keyboard.VKey - VK_F23; if (k == 0 || k == 1) raw[k]++; } if (r->header.dwType == RIM_TYPEMOUSE && !r->header.hDevice) { /* no device = from SendInput, not the user's hand */ moved += abs(r->data.mouse.lLastX); if (r->data.mouse.usButtonFlags & RI_MOUSE_WHEEL) wheel++; } }
 static LRESULT CALLBACK proc(HWND w, UINT m, WPARAM a, LPARAM l) {
     if (m == WM_INPUT) { alignas(8) BYTE b[256]; UINT n = sizeof b; if (GetRawInputData((HRAWINPUT)l, RID_INPUT, b, &n, sizeof(RAWINPUTHEADER)) != (UINT)-1) take((RAWINPUT*)b); }
     if (m == WM_KEYDOWN && (a == VK_F23 || a == VK_F24)) msgs[a - VK_F23]++;
@@ -25,6 +26,10 @@ int main() {
         m.hold(step == 1, true); round_(buffer);
         bool ok = step == 1 ? moved == 0 : moved > 0; bad += !ok;
         printf("%s %s, %s: moved %d\n", ok ? "ok  " : "FAIL", buffer ? "buffer" : "data", step == 1 ? "held" : "free", moved);
+    }
+    for (int percent : {200, 50}) {  // 4 moves of 3 px
+        m.hold(true, false); Mouse::scale = percent; round_(false); int a = moved; Mouse::scale = 100; round_(false); m.hold(false, false);
+        bool ok = moved && abs(a * 100 - moved * percent) <= 300; bad += !ok; printf("%s scale %d: %d instead of %d\n", ok ? "ok  " : "FAIL", percent, a, moved);
     }
     Mouse::hidden = VK_F24;
     for (int buffer = 0; buffer < 2; buffer++) for (int step = 0; step < 4; step++) {  // 0 free, 1 held, 2 held but looking around is allowed, 3 free

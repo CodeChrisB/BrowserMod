@@ -1,4 +1,4 @@
-REAL WEB BROWSER 0.9.7 for GTA VI (single player, VISE script + plugin)
+REAL WEB BROWSER 0.9.8 for GTA VI (single player, VISE script + plugin)
 =======================================================================
 
 A real web browser as an app on the in-game phone. Search, watch videos, read,
@@ -8,7 +8,7 @@ type and use tabs while you walk or drive.
 YOU NEED
 --------
 - Game build 1.0.2.1 in a runner that VISE supports
-- VISE, installed and working. Made and tested with VISE 0.9.9.
+- VISE, installed and working. Tested with VISE 1.1.0.
 - Microsoft Edge WebView2 Runtime. Windows 11 already has it.
 - An internet connection
 
@@ -21,8 +21,7 @@ INSTALL
 3. Copy "scripts" and "plugins" from this zip into it and let them merge:
       plugins\browser.asi
       scripts\browser.luau
-      scripts\browser\icon.png
-      scripts\browser\leave.png
+      scripts\browser\  (the whole folder: pictures and the ad blocker)
 4. Start the game, take out the phone and open "Browser".
 
 
@@ -101,6 +100,17 @@ camera and the browser comes back.
 
 Uploads: when a website asks for a file, your phone's camera roll opens. Tap a
 photo to send it. (VODKA runner; other runners may show an empty roll.)
+"Take photo" there opens the phone's camera on the whole screen. Walk and look
+around as usual (mouse or right stick), also up and down.
+  Photo  A / left click      Video  Y / V (again = stop)
+  Turn the phone  X / R      Back   B / right click
+  Zoom   LT RT / wheel       Filter d-pad or arrow keys left, right
+While filming: X / Shift = run, Y / V or B / right click = stop.
+Upright phone = upright picture (9:16), sideways = wide (16:9). Then choose "Use"
+or "Retake". Videos: 30 pictures a second with the game's sound, up to 60 seconds,
+about 0.4 MB per second (more when much moves). Websites have limits (Discord without Nitro: 10 MB), so the
+menu has "Small files" (0.2 MB per second) on the camera and sound page. Websites that ask for a camera photo open it at
+once. Your photos are kept in browser_data\camera_roll.
 
 Screen sharing (for example in a Discord call) sends the gameplay with the game's
 sound, also with the phone put away. The voices of the call are left out of it.

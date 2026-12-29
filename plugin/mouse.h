@@ -30,6 +30,7 @@ struct Mouse {
     }
     // ponytail: only the default map key; read VODKA's bindings.ini if people move the map to another one
     static inline int hidden = 'V';
+    static inline std::atomic<int> scale = 100;  // percent of the sideways movement that the game gets (the phone's camera turns faster)
     static inline std::atomic<int> hid;  // where the .exe met that key: 1 = key state, 2 = raw input, 4 = window message
 
 private:
@@ -52,6 +53,9 @@ private:
     static void rest(RAWINPUT* r) {
         if (auto& k = r->data.keyboard; r->header.dwType == RIM_TYPEKEYBOARD && k.VKey == hidden && !(k.Flags & RI_KEY_BREAK)) {
             hid |= 2; k.VKey = 0xFF; k.MakeCode = 0; k.Message = WM_NULL;  // 0xFF = no key
+        }
+        if (r->header.dwType == RIM_TYPEMOUSE && !no_look && scale != 100 && !(r->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) {
+            static int left; left += r->data.mouse.lLastX * scale; r->data.mouse.lLastX = left / 100; left %= 100;
         }
         if (r->header.dwType != RIM_TYPEMOUSE || !no_look) return;
         r->data.mouse.lLastX = r->data.mouse.lLastY = 0;

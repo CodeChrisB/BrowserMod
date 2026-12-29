@@ -10,6 +10,8 @@ int main() {
     RECT d = cam_fit(s); CHECK(d.left == 280 && d.right == 1000 && d.top == 0 && d.bottom == 720);
     s = cam_source({8, 31, 1288, 751}, false); d = cam_fit(s); CHECK(s.left == 8 && d.left == 0 && d.right == 1280 && d.bottom == 720);
     d = cam_fit({0, 0, 3440, 1440}); CHECK(d.left == 0 && d.right == 1280 && d.bottom - d.top == 536);
+    s = cam_source({0, 0, 1920, 1080}, CAM_TALL); d = cam_fit(s, CAM_H, CAM_W); CHECK(s.left == 686 && s.right == 1233 && s.top == 54 && s.bottom == 1026 && d.left <= 1 && d.right >= 719 && d.top <= 1 && d.bottom >= 1279);
+    s = cam_source({0, 0, 1920, 1080}, CAM_WIDE); d = cam_fit(s); CHECK(s.left == 288 && s.right == 1632 && s.top == 162 && s.bottom == 918 && d.left == 0 && d.right == 1280 && d.bottom == 720);
 
     std::mt19937 g(1); std::normal_distribution<float> game(0, 0.1f), voice(0, 0.03f);
     for (int lag = -4; lag <= 3; lag++) {  // the voice is `lag` packets away from where the timestamps say; -4 = not in the mix

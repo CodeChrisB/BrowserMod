@@ -10,7 +10,7 @@ assert f'#define VERSION "{v}"' in cpp.read_text("utf8"), "browser.cpp has anoth
 assert re.fullmatch(r"\d+\.\d\.\d", v), "version.txt has no dots: after 0.9.9 comes 1.0.0, not 0.9.10"
 assert int((R / "version.txt").read_text()) == int(v.replace(".", "")), "version.txt has another version"
 assert asi.stat().st_mtime > cpp.stat().st_mtime, "browser.asi is older than its source: build first"
-files = {"README.txt": R / "README.txt", "scripts/browser.luau": lua, "scripts/browser/icon.png": R / "scripts/browser/icon.png", "scripts/browser/leave.png": R / "scripts/browser/leave.png",
+files = {"README.txt": R / "README.txt", "scripts/browser.luau": lua, "scripts/browser/icon.png": R / "scripts/browser/icon.png", "scripts/browser/leave.png": R / "scripts/browser/leave.png", "scripts/browser/camera_tall.png": R / "scripts/browser/camera_tall.png", "scripts/browser/camera_wide.png": R / "scripts/browser/camera_wide.png", "scripts/browser/camera_filters.png": R / "scripts/browser/camera_filters.png", "scripts/browser/camera_tall_rec.png": R / "scripts/browser/camera_tall_rec.png", "scripts/browser/camera_wide_rec.png": R / "scripts/browser/camera_wide_rec.png",
          "plugins/browser.asi": asi, "WebView2-LICENSE.txt": R / "plugin/WebView2-LICENSE.txt"}
 # uBlock Origin Lite (GPLv3), unchanged; newer lists = unpack a newer uBOLite_<v>.edge.zip from github.com/uBlockOrigin/uBOL-home there
 ubo = R / "scripts/browser/ublock"
