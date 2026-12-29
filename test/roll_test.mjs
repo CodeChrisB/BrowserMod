@@ -25,7 +25,7 @@ const eq = (a, b) => JSON.stringify(a) == JSON.stringify(b);
 try {
     save(); for (let i = 0; i < 60 && !fs.readFileSync(at('host.log'), 'utf8').includes('webview ready'); i++) await sleep(250); await sleep(1500);
     const pages = async () => (await (await fetch(`http://127.0.0.1:${DBG}/json`)).json()).filter(t => t.type == 'page');
-    let bar, tab, roll; for (const t of await pages()) { const k = await ev(t, 'typeof upd=="function"?1:location.host?2:3'); if (k == 1) bar = t; if (k == 2) tab = t; if (k == 3) roll = t; }
+    let bar, tab, roll; for (const t of await pages()) { const k = await ev(t, 'typeof upd=="function"?1:typeof hit=="function"?0:location.host?2:3'); if (k == 1) bar = t; if (k == 2) tab = t; if (k == 3) roll = t; }
     await ev(bar, `P('go\\thttp://localhost:${PORT}/')`); await sleep(1500);
     // Taps like the phone's cursor (CSS px * 1.75, below the 120 px bar).
     const tap = async (t, sel) => { const r = await ev(t, `(()=>{const r=document.querySelector('${sel}').getBoundingClientRect();return [r.x+r.width/3,r.y+r.height/2]})()`); cmd(`click ${Math.round(r[0] * 1.75)} ${Math.round(r[1] * 1.75 + 120)}`); await sleep(1100); };

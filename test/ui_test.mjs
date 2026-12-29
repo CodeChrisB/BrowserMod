@@ -30,7 +30,7 @@ const shot = async n => { await sleep(900); execFileSync('python', ['-c', 'impor
 try {
     save(); for (let i = 0; i < 80 && !fs.readFileSync(at('host.log'), 'utf8').includes('webview ready'); i++) await sleep(250);
     await sleep(2000);
-    const v = {}; for (const t of await targets()) if (t.type == 'page') { const e = await attach(t); v[await e('typeof upd=="function"?"bar":/google/.test(location.host)?"tab":"menu"')] = e; }
+    const v = {}; for (const t of await targets()) if (t.type == 'page') { const e = await attach(t); v[await e('typeof upd=="function"?"bar":typeof hit=="function"?"kb":/google/.test(location.host)?"tab":"menu"')] = e; }
     const go = u => v.bar(`P(${JSON.stringify('go\t' + u)})`), post = m => v.bar(`P(${JSON.stringify(m)})`);
     const tap = async (e, id, z = 1.75, y0 = 0) => { const r = await e(`(()=>{const r=${id}.getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2]})()`); cmd(`click ${Math.round(r[0] * z)} ${Math.round(r[1] * z + y0)}`); await sleep(500); };
     if (PROMO) {
@@ -45,9 +45,17 @@ try {
     check('no second input field', await v.menu("document.querySelectorAll('input').length") === 0); check('the bar invites to search', await v.bar("u.value==''&&u.placeholder") == 'Search Google or type a URL');
     const open = () => v.menu("[...document.querySelectorAll('section')].filter(s=>!s.hidden).map(s=>s.id).join()");
     for (const [i, id] of ['past', 'media', 'perms', 'keys'].entries()) {
-        await tap(v.menu, `mo.children[${i}]`, 1.75, 120); check('opens ' + id, await open() == id, await open()); await shot(`2-${id}`);
-        cmd('back'); await sleep(400); check('back to the hub', await open() == 'hub' && await v.bar('last.menu') == 1, await open());
+        await tap(v.menu, `mo.children[${i}]`, 1.75, 120); check('opens ' + id, await open() == id, await open()); await shot(`2-${id}`); check('the bar has only Back and the name', await v.bar("[g.textContent!='',[s,w,t].every(e=>!e.offsetWidth),getComputedStyle(u).opacity,!!b.offsetWidth].join()") == 'true,true,0,true', await v.bar('g.textContent'));
+        cmd('back'); await sleep(400); check('back to the hub', await open() == 'hub' && await v.bar('last.menu') == 1 && await v.bar('!!t.offsetWidth&&!g.offsetWidth'), await open());
     }
+    const still = () => /still\ton/.test(fs.readFileSync(at('browser_data', 'media.tsv'), 'utf8')), said = () => fs.readFileSync(at('host.log'), 'utf8').match(/browser_still .*/g)?.pop();
+    await v.menu("page('keys')"); await sleep(300); check('walking is allowed at first', !still() && /false/.test(said()), said());
+    await tap(v.menu, 'st', 1.75, 120); check('stand still: on, saved, told to the script', still() && /true/.test(said()) && await v.menu("st.classList.contains('yes')"), said()); await shot('2-still');
+    await tap(v.menu, 'st', 1.75, 120); check('and off again', !still() && /false/.test(said()), said()); cmd('back'); await sleep(400);
+    const looks = () => fs.readFileSync(at('host.log'), 'utf8').match(/browser_look .*/g)?.pop(), isYes = () => v.menu("lk.classList.contains('yes')");
+    await v.menu("page('keys')"); await sleep(300); check("don't look around: on at first", /true/.test(looks()) && await isYes(), looks());
+    await tap(v.menu, 'lk', 1.75, 120); check('off, saved, told to the script', /look\toff/.test(fs.readFileSync(at('browser_data', 'media.tsv'), 'utf8')) && /false/.test(looks()) && !await isYes(), looks());
+    await tap(v.menu, 'lk', 1.75, 120); check('on again', /true/.test(looks()) && await isYes(), looks()); await shot('2-look'); cmd('back'); await sleep(400);
     check('controller controls after A', await v.menu("''+/LB/.test(ct.textContent)+/Ctrl/.test(ct.textContent)") == 'truefalse');
     const kr = await v.menu("(()=>{const r=mo.children[3].getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2]})()"); cmd(`enter ${Math.round(kr[0] * 1.75)} ${Math.round(kr[1] * 1.75 + 120)}`); await sleep(500);
     check('keyboard controls after Enter', await open() == 'keys' && await v.menu("''+/LB/.test(ct.textContent)+/Ctrl/.test(ct.textContent)") == 'falsetrue'); await shot('3-keyboard');
@@ -57,18 +65,18 @@ try {
     check('a resting stick changes nothing', await stick('0 3000') == 'keys'); check('moving the stick switches to controller', await stick('0 -20000') == 'pad'); await stick('0 0');
     await press(39); check('and back', await scheme() == 'keys'); check('a button does it too', await stick('32768 0') == 'pad'); fs.rmSync(at('pad'));
     cmd('back'); await sleep(400);
-    const bar_w = () => v.menu('innerWidth-document.documentElement.clientWidth'), saved = () => fs.readFileSync(at('browser_data', 'history.tsv'), 'utf8').length;
-    check('no scrollbar when everything fits', await bar_w() === 0, await bar_w()); await v.menu("for(let i=0;i<7;i++)tabs.append(tabs.firstChild.cloneNode(true))"); check('thin scrollbar when needed', await bar_w() == 4, await bar_w()); await shot('3-many-tabs');
-    const marks = () => fs.readFileSync(at('browser_data', 'bookmarks.tsv'), 'utf8').trim().split('\n').map(l => l.split('\t')[1]).join(), names = () => v.menu("[...bm.children].map(e=>e.textContent).join()");
-    check('default bookmarks', /,Google,YouTube,Wikipedia,Reddit,GitHub$/.test(await marks()) && await names() == marks(), await names());
-    post('menu'); await sleep(400); post('menu'); await sleep(900); await tap(v.menu, 'ed', 1.75, 120); await shot('3-edit');
+    const bar_w = () => v.menu('bm.offsetWidth-bm.clientWidth'), saved = () => fs.readFileSync(at('browser_data', 'history.tsv'), 'utf8').length;
+    check('no scrollbar when everything fits', await bar_w() === 0, await bar_w()); await v.menu("for(let i=0;i<20;i++)bm.append(bm.firstChild.cloneNode(true))"); check('thin scrollbar when needed', await bar_w() == 4, await bar_w()); const dock = () => v.menu('[dock.getBoundingClientRect().bottom-innerHeight,top1.getBoundingClientRect().top,scrollY].map(Math.round).join()'), dock0 = await dock(); for (let i = 0; i < 8; i++) { cmd('scroll 600 345 600'); await sleep(120); } await sleep(500); check('only the icons scroll, the bottom bar stays at the edge', await v.menu('bm.scrollTop') > 100 && await dock() == dock0 && /^[01],12,0$/.test(dock0), [dock0, await dock()]); await shot('3-many');
+    const marks = () => fs.readFileSync(at('browser_data', 'bookmarks.tsv'), 'utf8').trim().split('\n').map(l => l.split('\t')[1]).join(), names = () => v.menu("[...bm.querySelectorAll('.site .nm')].map(e=>e.textContent).join()");
+    post('menu'); await sleep(400); post('menu'); await sleep(900); check('default bookmarks', /,Google,YouTube,Wikipedia,Reddit,GitHub$/.test(await marks()) && await names() == marks(), await names());
+    await tap(v.menu, 'ed', 1.75, 120); await shot('3-edit');
     await tap(v.menu, 'bm.children[4]', 1.75, 120); check('a default bookmark can be removed', /,Google,YouTube,Reddit,GitHub$/.test(marks()) && await names() == marks() && await open() == 'hub', marks());
     post('menu'); await sleep(400); post('menu'); await sleep(900); check('it stays away', await names() == marks() && /bookmarks\tadded/.test(fs.readFileSync(at('browser_data', 'media.tsv'), 'utf8')), await names());
     await tap(v.menu, 'mo.children[0]', 1.75, 120); if (await open() != 'past') { await v.menu('page("past")'); await sleep(400); }
     await tap(v.menu, 'dh', 1.75, 120); check('delete asks first', saved() > 0 && await v.menu('dh.textContent') == 'Really delete all?', await v.menu('dh.textContent')); await shot('3-delete');
     await tap(v.menu, 'dh', 1.75, 120); check('history deleted', saved() === 0 && await v.menu('hi.textContent') == 'Nothing yet'); cmd('back'); await sleep(400);
     await tap(v.bar, 'u'); check('address bar starts empty in the menu', await v.bar('u.value') === '');
-    cmd('back'); await sleep(400); check('back closes the menu', await v.bar('last.menu') == 0);
+    cmd('back'); await sleep(400); check('back closes the keyboard first', await v.bar('last.menu') == 1); cmd('back'); await sleep(400); check('back on the hub closes the browser', /browser_close/.test(fs.readFileSync(at('host.log'), 'utf8'))); cmd('home'); await sleep(400); check('Y goes back to the page', await v.bar('last.menu') == 0);
     await go(B + '/a'); await sleep(800); await shot('5-page');
     await go(B + '/some/long/path/that/does/not/fit?in=the&address=bar'); await sleep(600); await tap(v.bar, 'u'); await shot('6-address');
     await go('http://localhost:1/'); await sleep(2500); await shot('7-error');
@@ -78,7 +86,7 @@ try {
     const keys = (...k) => fs.writeFileSync(at('keys'), k.join(' ')), hold = async (k, ms) => { keys(k); await sleep(ms); keys(); await sleep(250); };
     await go(B + '/type'); await sleep(1000); await tap(v.tab, 'i', 1.75, 120); await sleep(500);
     const val = () => v.tab('i.value'), len = async () => (await val())?.length; let n;
-    await hold(65, 60); check('a tap types one', await val() === 'a', await val());
+    await hold(65, 60); check('a tap types one', (await val())?.toLowerCase() === 'a', await val());
     await hold(65, 1500); n = await len(); check('holding types about every 100 ms', n >= 11 && n <= 15, n);
     await hold(8, 900); let m = await len(); check('Backspace repeats', n - m >= 5 && n - m <= 8, [n, m]);
     await hold(66, 1500); await v.tab('i.setSelectionRange(0, 0)'); n = await len(); await hold(46, 900); m = await len(); check('Delete repeats', n - m >= 5 && n - m <= 8, [n, m]);

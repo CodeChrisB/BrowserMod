@@ -7,3 +7,4 @@ reddit/
 plugin/browser.lib
 node_modules/
 __pycache__/
+scripts/browser/ublock/

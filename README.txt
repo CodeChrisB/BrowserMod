@@ -1,4 +1,4 @@
-REAL WEB BROWSER 0.9.6 for GTA VI (single player, VISE script + plugin)
+REAL WEB BROWSER 0.9.7 for GTA VI (single player, VISE script + plugin)
 =======================================================================
 
 A real web browser as an app on the in-game phone. Search, watch videos, read,
@@ -28,18 +28,20 @@ INSTALL
 
 CONTROLS
 --------
-Cursor              Left stick / D-pad / arrow keys
-Click               A / Enter
-Select text         Hold A and move
-Scroll              Right stick / Page Up, Page Down
+Cursor              Left stick / D-pad / arrow keys / mouse
+Click               A / Enter / left mouse button
+Select text         Hold A (or the left mouse button) and move
+Scroll              Right stick / Page Up, Page Down / mouse wheel
 Next / last reel    Push the right stick once / Page Up, Page Down
                     (Instagram Reels, YouTube Shorts; hold to go on)
 Zoom                LB, RB / Ctrl and + -
-Back                B / Backspace (outside text fields)
+Back                B / Backspace (outside text fields) / right mouse button;
+                    on the start page it closes the browser
 Menu                Y (tap) / Home (tabs, bookmarks, and pages for history,
                     camera and sound, permissions, controls)
 Reload              F5
 New / close tab     Ctrl+T / Ctrl+W
+Reopen closed tab   Ctrl+Shift+T / menu
 Address bar         Ctrl+L
 Copy, paste, all    Ctrl+C, X, V, A
 Leave a text field  Up / Down
@@ -47,6 +49,32 @@ Close               Hold B / End
 Leave, keep running Hold Y (controller or keyboard): puts the phone away, calls
                     and videos in calls go on
 Click a text field and type on your keyboard. Hold a key to repeat it.
+With a controller a keyboard opens on the phone, with the letters of your Windows
+keyboard: D-pad or stick = from key to key, A = type (hold to repeat), B or X = close.
+X also opens it, for text fields where it does not come by itself.
+
+
+TABS, MESSAGES AND DOWNLOADS
+----------------------------
+Your tabs come back after a restart. Each one loads when you open it.
+Messages and questions of a website fill the screen: answer them there, Back
+means Cancel. Websites that ask for your location or want to send notifications
+get a "no".
+Downloads: the address bar asks every time. Allowed files go to the Downloads
+folder of your PC, so only allow what you trust.
+
+
+Menu > Controls > "Stand still while browsing" stops your character from walking
+while the browser is open (off by default). Driving still works.
+"Don't look around" (on by default) keeps the camera where it is, so the mouse and
+the right stick only move and scroll inside the browser.
+
+The menu can also ask for the desktop version of a site (this tab only) and turn
+the ad blocker off. It also hides most cookie banners and closes ad popups.
+It is uBlock Origin Lite by Raymond Hill, unchanged (GPLv3, see
+scripts/browser/ublock/LICENSE.txt, source: github.com/uBlockOrigin/uBOL-home).
+The button next to the star turns the phone sideways and back: wide pages and videos.
+A video's own fullscreen button also hides the address bar; B / Backspace leaves it.
 
 
 SOUND
@@ -86,11 +114,13 @@ GOOD TO KNOW
 ------------
 - Google blocks signing in from embedded browsers. Google sites work without
   an account.
-- Cookies, history and bookmarks stay on your PC, in the "browser_data" folder
+- Cookies, history, open tabs and bookmarks stay on your PC, in the "browser_data" folder
   next to "plugins". Anybody with that folder may be signed in as you: never
   share it.
-- The bookmark icons come from Google: opening the menu sends it the site names
-  of your bookmarks (like "reddit.com"), not the full addresses.
+- At every start the browser asks GitHub for the newest version number of this mod
+  and tells you in the menu if there is a newer one. Nothing about you is sent.
+- The icons in the menu come from Google: opening the menu sends it the site names
+  of your bookmarks and open tabs (like "reddit.com"), not the full addresses.
 - Websites are real. Watch what is on screen when you record or stream.
 - For single player only.
 

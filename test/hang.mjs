@@ -18,7 +18,7 @@ try {
   save(); let l = []; for (let i = 0; i < 60 && l.filter(t => t.type === 'page').length < 3; i++) { await sleep(250); l = await list().catch(() => []); }
   await sleep(1000); l = (await list()).filter(t => t.type === 'page'); let ui = null;
   for (const t of l) { const ws = new WebSocket(t.webSocketDebuggerUrl); await new Promise(r => ws.onopen = r);
-    const has = await new Promise(r => { ws.onmessage = e => r(JSON.parse(e.data).result?.result?.value); ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression: 'document.documentElement.outerHTML.length' } })); }); ws.close(); if (has > 500) ui ??= t; }
+    const has = await new Promise(r => { ws.onmessage = e => r(JSON.parse(e.data).result?.result?.value); ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression: 'typeof upd=="function"?999:0' } })); }); ws.close(); if (has > 500) ui ??= t; }
   const go = u => say(ui, 'Runtime.evaluate', { expression: `chrome.webview.postMessage(${JSON.stringify('go\t' + u)})` }), cmd = m => say(ui, 'Runtime.evaluate', { expression: `chrome.webview.postMessage(${JSON.stringify(m)})` });
   await go(`http://127.0.0.1:${port + 100}/anim`); await sleep(1000); console.log('normal page, frames in 2 s:', await count(2000));
   await go(`http://localhost:${port + 100}/hang`); await sleep(2000); console.log('page hung,   frames in 2 s:', await count(2000));

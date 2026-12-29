@@ -3,6 +3,9 @@
 // browser.asi: real Edge (WebView2) browser for the in-game phone.
 // Hidden WebViews (never on screen): a 690x120 address bar, the tabs and a menu page (tabs, bookmarks,
 // history), each 690x1086 below the bar. browser.luau shows them on the handset.
+// Held sideways (button in the bar, event "browser_turn" {on}): everything is 1206 wide, pictures are called <kind>_w<n>.jpg
+// (f<n> / wf<n> without the address bar: fullscreen, "full" in the same event),
+// Luau turns the phone and the pictures. Clicks come in the coordinates of the turned picture.
 // Luau -> plugin: scripts\.data\browser.json (vise.storage key "ipc"):
 //   active, want (page frame wanted), bwant (bar frame wanted), sid (script session), q ("<seq> <cmd> [args]")
 // Plugin -> Luau: scripts\browser\frame_<n>.jpg and bar_<n>.jpg. Luau polls picture_load for the number it wants.
@@ -24,9 +27,14 @@
 #include <algorithm>
 #include <regex>
 #include <functional>
+#include <memory>
+#include <tuple>
+#include <wrl.h>
 #include "WebView2.h"
+#include "WebView2EnvironmentOptions.h"
 #include "camera.h"
 #include "key_repeat.h"
+#include "mouse.h"
 
 extern "C" {
 typedef struct { const char* ptr; size_t len; } vise_sv;
@@ -40,32 +48,49 @@ typedef struct {
 typedef struct { uint32_t size; uint16_t abi_major, abi_minor; vise_sv name, version, author; } vise_plugin_info_v1;
 }
 
-static const int W = 690, H = 1206, BAR = 120, PH = H - BAR;
+static const int BAR_H = 120;
+static int W = 690, H = 1206, BAR = BAR_H, PH = H - BAR, KB = 420;  // as the player sees it: 1206x690 while the phone is held sideways (see turn)
+static bool g_wide, g_full;  // g_full: a website shows something fullscreen, so no address bar (BAR = 0)
 static const double ZOOM = 1.75;  // 690 px / 1.75 = ~394 CSS px wide: sites serve their phone layout
 static const int MAX_TABS = 8;
 static const wchar_t* UA = L"Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
 
 struct Tab { ICoreWebView2Controller* c = nullptr; ICoreWebView2* v = nullptr; double zoom = ZOOM; bool loading = false;
-             bool mic = false, webcam = false, desktop = false, muted = false; };  // real devices allowed since this page loaded; desktop user agent
+             bool mic = false, webcam = false, desktop = false, want_desktop = false, muted = false;  // real devices allowed since this page loaded; desktop user agent
+             std::wstring later, later_title;       // a tab from last time that was not opened yet: its address (see wake)
+             int dialogs = 0; bool quiet = false;   // alert() and the like since this page loaded; quiet = the user wants no more
+             bool full = false;                     // the page has something fullscreen
+             ULONGLONG crashed = 0;
+             ICoreWebView2* opener = nullptr; bool bye = false;  // only to compare: the tab that opened this one; the page called close()
+             ICoreWebView2Frame2* field = nullptr; int field_end = 0; };  // the frame whose text field has the focus, and where that ends in it
 struct Entry { std::wstring u, t; };
 
 static const vise_host_api_v1* g_host;
 static HANDLE g_thread; static DWORD g_tid;
 static HWND g_win;
 static ICoreWebView2Environment* g_env;
-static ICoreWebView2Controller *g_barc, *g_menuc;
-static ICoreWebView2 *g_bar, *g_menu;
+static ICoreWebView2Controller *g_barc, *g_menuc, *g_kbc;
+static ICoreWebView2 *g_bar, *g_menu, *g_kb;
 static std::vector<Tab*> g_tabs;
 static int g_active = 0;
 static bool g_pad = true;  // controller used last, not the keyboard (see use_pad)
+static std::wstring g_sub_name;
 static bool g_menu_open, g_sub;  // g_sub: a sub page of the menu (history, controls...) is open
 static ICoreWebView2* g_focus;  // where typing goes (change it with set_focus)
 static KeyRepeat g_rep;  // not for Y: holding it leaves the phone
 static std::vector<Entry> g_bm, g_hist;
 static std::wstring g_root, g_data;  // runner dir / browser_data dir, both end with '\'
+static Mouse g_mouse;
+#define VERSION "0.9.7"
+// version.txt in the repository holds the newest version without dots (0.9.7 = 97); the bar asks for it at every start.
+static constexpr int version_number() { int n = 0; for (char c : VERSION) if (c >= '0' && c <= '9') n = n * 10 + c - '0'; return n; }
+static bool g_news;  // there is a newer one: the hub says so
 static bool g_on;  // phone app open
-static long long g_want = -1, g_bwant = -1, g_last_seq = -1;
+static long long g_want = -1, g_last_seq = -1;
 static std::string g_sid;
+static std::vector<Entry> g_closed;         // for "Reopen closed tab", newest last
+static bool g_restored;                    // the tabs from last time are back: from now on tabs.tsv follows the open ones
+static bool g_again; static DWORD g_rest; static ULONGLONG g_died;  // the whole WebView2 engine crashed: start it again (see ui_thread)
 
 static void logs(const char* s) {
     if (g_host && g_host->size >= offsetof(vise_host_api_v1, skip) && g_host->log) { vise_sv m{s, strlen(s)}; g_host->log(g_host->ctx, 2, &m); }
@@ -95,16 +120,21 @@ svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:2;stroke-l
 #t b{box-sizing:border-box;min-width:24px;height:24px;border:2px solid #fff;border-radius:6px;font-size:13px;line-height:20px;text-align:center}
 #l{position:fixed;left:0;bottom:0;height:3px;width:0;background:#4c8dff}
 #r{background:#e02b2b;color:#fff;border-radius:6px;padding:3px 5px;font-size:11px;font-weight:700;display:none}
+/* A page of the menu (history, controls...): only Back and its name. The address field stays reachable for Ctrl+L */
+#g{display:none;flex:1;min-width:0;padding-left:8px;font-size:18px}.sub #g{display:block}.sub #s,.sub #w,.sub #t{display:none}.sub #u:not(:focus){position:absolute;opacity:0;pointer-events:none}.sub:has(#u:focus) #g{display:none}
 #p{position:fixed;inset:0;background:#2b3a55;display:none;align-items:center;gap:6px;padding:0 8px}
 #p div{flex:1;min-width:0;line-height:1.25;font-size:13px}#h{word-break:break-all}#p button{font-size:14px;padding:0 11px}#ok{background:#4c8dff}</style>
-<form id=f><button type=button id=b><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button><span id=r></span><input id=u autocomplete=off spellcheck=false placeholder="Search Google or type a URL"><button type=button id=s><svg viewBox="0 0 24 24"><path d="M12 3l2.8 5.8 6.2.9-4.5 4.4 1.1 6.3L12 17.4l-5.6 3 1.1-6.3L3 9.7l6.2-.9z"/></svg></button><button type=button id=t><b id=n>1</b></button></form><div id=l></div>
-<div id=p><div><b id=h></b> wants to use <span id=k></span></div><button id=no>Block</button><button id=ok>Allow</button></div>
+<form id=f><button type=button id=b><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button><span id=r></span><b id=g></b><input id=u autocomplete=off spellcheck=false placeholder="Search Google or type a URL"><button type=button id=s><svg viewBox="0 0 24 24"><path d="M12 3l2.8 5.8 6.2.9-4.5 4.4 1.1 6.3L12 17.4l-5.6 3 1.1-6.3L3 9.7l6.2-.9z"/></svg></button><button type=button id=w aria-label="Turn the phone"><svg viewBox="0 0 24 24"><rect x="3" y="9" width="11" height="12" rx="2"/><path d="M10 4h6a4 4 0 0 1 4 4v5M17 10l3 3 3-3"/></svg></button><button type=button id=t><b id=n>1</b></button></form><div id=l></div>
+<div id=p><div><b id=h></b> wants to <span id=k></span></div><button id=no>Block</button><button id=ok>Allow</button></div>
 <script>%GO%
 let last={url:'',host:'',star:0,tabs:1,load:0};
-b.onclick=()=>P('back');s.onclick=()=>P('star');t.onclick=()=>P('menu');
+b.onclick=()=>P('back');s.onclick=()=>P('star');w.onclick=()=>P('turn');t.onclick=()=>P('menu');
 u.onfocus=()=>{u.value=last.menu?'':last.url;u.select()};u.onblur=()=>upd(last);
 f.onsubmit=e=>{e.preventDefault();const v=u.value.trim();u.blur();P('go\t'+toUrl(v))};
-function upd(d){last=d;if(document.activeElement!==u)u.value=d.host;s.disabled=d.menu||!d.url;s.className=d.star&&!s.disabled?'on':'';n.textContent=d.tabs;l.style.width=d.load?'65%':'0';r.textContent=d.live;r.style.display=d.live?'block':'none'}
+function upd(d){last=d;if(document.activeElement!==u)u.value=d.host;s.disabled=d.menu||!d.url;s.className=d.star&&!s.disabled?'on':'';n.textContent=d.tabs;f.className=d.sub?'sub':'';g.textContent=d.sub||'';l.style.width=d.load?'65%':'0';r.textContent=d.live;r.style.display=d.live?'block':'none'}
+// The newest version (see VERSION). No internet or no such file: nothing happens.
+const news=u=>fetch(u,{cache:'no-store'}).then(r=>r.ok?r.text():'').then(x=>{if(/^\s*\d{1,6}\s*$/.test(x))P('ver\t'+x.trim())}).catch(()=>{});
+news('https://raw.githubusercontent.com/CodeChrisB/BrowserMod/main/version.txt');
 // Permission question; answers in the first 0.7 s are ignored (a click meant for something else).
 let pid=0,since=0;
 function ask(id,host,what){if(id!==pid)since=Date.now();pid=id;p.style.display=id?'flex':'none';h.textContent=host.length>48?String.fromCharCode(8230)+host.slice(-47):host;k.textContent=what}
@@ -126,6 +156,38 @@ D.n.forEach((n,i)=>{const e=new Image;e.loading='lazy';e.src='https://camera-rol
 no.onclick=()=>P('menu');ok.onclick=()=>P('roll\t'+[...on].join(' '));
 </script>)HTML";
 
+// On-screen keyboard for the controller, 690x420, over the lower end of the page. The letters are those of the player's
+// Windows keyboard (kb_show), so QWERTZ, AZERTY and Cyrillic players get their own. hit() = a press at x, y in CSS px.
+static const wchar_t* KB_HTML = LR"HTML(<!doctype html><meta name=viewport content="width=device-width"><body>
+<style>html,body{margin:0;height:100%;overflow:hidden;background:#15181c;color:#eee;font:20px system-ui}#k{display:flex;flex-direction:column;height:100%}
+.r{flex:1;display:flex;justify-content:center;min-height:0}.r b{box-sizing:border-box;flex:none;display:flex;align-items:center;justify-content:center;font-weight:400;border:2px solid #15181c;border-radius:9px;background:#2a2e35;overflow:hidden}
+.r b.f{background:#1f2329;font-size:16px;color:#c8ced6}.r b.on{background:#4c8dff;color:#fff}.r b.go{background:#4c8dff;color:#fff}svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}</style><div id=k></div>
+<script>%GO%
+let R=['qwertyuiop','asdfghjkl','zxcvbnm'],C=10,sym=false,up=0;  // up: 1 = next letter, 2 = all
+const S=['@#$_&-+()/','*"\':;!?%=~','<>[]\\|^'],I=d=>'<svg viewBox="0 0 24 24"><path d="'+d+'"/></svg>';
+function set(r){R=r;C=Math.max(10,r[0].length,r[1].length,r[2].length+3);sym=false;up=0;draw()}
+function draw(){k.replaceChildren();const w=100/C,all=[],row=l=>{all.push(l.map(x=>x[2]).join());const e=document.createElement('div');e.className='r';for(const [t,a,n,c,h] of l){const b=document.createElement('b');b.style.width=w*n+'%';b.dataset.a=a;if(c)b.className=c;if(h)b.innerHTML=h;else b.textContent=t;e.append(b)}k.append(e)};
+const L=sym?S:up?R.map(x=>[...x].map(q=>q.toLocaleUpperCase().length==1?q.toLocaleUpperCase():q).join('')):R,ch=x=>[...x].map(q=>[q,'='+q,1]);
+row(ch('1234567890'));row(ch(L[0]));row(ch(L[1]));
+row([sym?['','',1.5,'f']:['','up',1.5,'f'+(up?' on':''),I(up>1?'M12 4l8 8h-5v4H9v-4H4zM9 20h6':'M12 4l8 8h-5v7H9v-7H4z')],...ch(L[2]),['','del',1.5,'f',I('M9 6h12v12H9l-6-6zM12 9.5l5 5M17 9.5l-5 5')]]);
+row([[sym?'abc':'#+=','sym',1.5,'f'],[',','=,',1],['space','= ',C-6.5,'f'],['.','=.',1],['','left',1,'f',I('M15 6l-6 6 6 6')],['','right',1,'f',I('M9 6l6 6-6 6')],['','enter',1,'go',I('M20 5v7H5M9 8l-4 4 4 4')]]);P('rows\t'+all.join('|'))}
+function hit(x,y,again){const a=document.elementFromPoint(x,y)?.closest('b')?.dataset.a;if(!a||again&&!/^=|^del|^left|^right/.test(a))return;
+if(a=='sym'){sym=!sym;draw()}else if(a=='up'){up=(up+1)%3;draw()}else{P('k\t'+a);if(up==1&&a[0]=='='){up=0;draw()}}}
+draw();</script>)HTML";
+
+// alert(), confirm() and prompt() of a website: their own windows would be invisible and block the page for ever.
+static const wchar_t* DIALOG_HTML = LR"HTML(<!doctype html><meta name=viewport content="width=device-width"><body>
+<style>body{margin:0;min-height:100vh;display:flex;align-items:center;font:17px system-ui;background:#101317;color:#eee}form{flex:1;min-width:0;margin:16px;padding:18px;background:#1b1e23;border-radius:14px}
+small{color:#a3abb5}#m{margin:10px 0 18px;line-height:1.4;white-space:pre-wrap;overflow-wrap:anywhere;max-height:55vh;overflow:auto}
+input{box-sizing:border-box;width:100%;height:46px;margin-bottom:18px;border:0;border-radius:10px;background:#2a2e35;color:#fff;padding:0 14px;font:17px system-ui;outline:none}input:focus{box-shadow:0 0 0 2px #4c8dff}
+div.b{display:flex;gap:8px}button{flex:1;height:46px;border:0;border-radius:10px;background:#2a2e35;color:#fff;font:16px system-ui}#ok{background:#4c8dff}#mute{width:100%;margin-top:8px;color:#a3abb5}[hidden]{display:none}</style>
+<form id=f><small id=h></small><div id=m></div><input id=i autocomplete=off><div class=b><button type=button id=no>Cancel</button><button id=ok>OK</button></div><button type=button id=mute>No more messages from this page</button></form>
+<script>%GO%
+const D=%DATA%,t0=Date.now(),say=x=>{if(Date.now()-t0>700)P('dlg\t'+x)};  // taps in the first 0.7 s were meant for the website
+h.textContent=D.host+' says';m.textContent=D.text;i.value=D.def;i.hidden=D.kind!='prompt';no.hidden=D.kind=='alert';mute.hidden=!D.again;
+f.onsubmit=e=>{e.preventDefault();say('1'+i.value)};no.onclick=()=>say('0');mute.onclick=()=>say('q');
+</script>)HTML";
+
 static const wchar_t* MENU_HTML = LR"HTML(<!doctype html><meta name=viewport content="width=device-width"><body>
 <style>button{font-family:inherit}body{margin:0;font:16px system-ui;background:#101317;color:#eee;padding:12px 16px}
 h2{font-size:14px;text-transform:uppercase;letter-spacing:.08em;color:#a3abb5;margin:16px 0 6px}h2:first-child{margin-top:4px}.hd{display:flex;align-items:center;justify-content:space-between}
@@ -133,8 +195,6 @@ h2{font-size:14px;text-transform:uppercase;letter-spacing:.08em;color:#a3abb5;ma
 .row.on{box-shadow:inset 0 0 0 2px #4c8dff}.row span{flex:1;min-width:0;display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 small{color:#a3abb5}.row div{flex:1;min-width:0}.row div small{display:block;margin-top:1px}
 .row .x{flex:none;display:flex;align-items:center;justify-content:center;align-self:stretch;width:46px;margin-right:-12px;color:#a3abb5}.x svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round}
-.grid{display:grid;grid-template-columns:1fr 1fr;gap:6px}.card{background:#22262d;border-radius:10px;line-height:38px;padding:0 14px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
-.card img,.card svg{width:20px;height:20px;border-radius:4px;vertical-align:-4px;margin-right:8px}.card svg{fill:none;stroke:#a3abb5;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 .new{background:#22262d;color:#fff;border:0;border-radius:10px;height:34px;padding:0 14px;font-size:15px}.new:disabled{color:#a3abb5}
 .help{color:#a3abb5;font-size:13px;line-height:1.4;margin:8px 0 0}
 /* Key caps like the game's own button hints */
@@ -143,31 +203,55 @@ small{color:#a3abb5}.row div{flex:1;min-width:0}.row div small{display:block;mar
 kbd{box-sizing:border-box;min-width:23px;height:23px;padding:0 6px;border-radius:5px;background:#fff;color:#000;font:700 14px/24px Bahnschrift,system-ui;font-stretch:75%;text-align:center}kbd.o{border-radius:12px;padding:0}
 /* Thin scrollbar, only there when the page is too long (body: stronger than the rule in HELPERS that hides it on websites) */
 body::-webkit-scrollbar{width:4px}body::-webkit-scrollbar-thumb{background:#5a6472;border-radius:2px}
-.edit .card{position:relative;padding-right:34px}.edit .card::after{content:'\00d7';position:absolute;right:12px;top:0;color:#ff6b6b;font-size:22px}
-#ed{padding:0 10px}#ed[hidden]{display:none}#ed.on{background:#4c8dff}#ed svg{display:block;width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
-#tabs .row{min-height:40px;margin-bottom:5px}</style>
-<section id=hub><h2 class=hd>Tabs<button class=new id=nt>+ New tab</button></h2><div id=tabs></div>
-<h2 class=hd>Bookmarks<button class=new id=ed aria-label="Edit bookmarks"><svg viewBox="0 0 24 24"><path d="M4 20l1-5L16 4l4 4L9 19zM13 7l4 4"/></svg></button></h2><div id=bm class=grid></div>
-<h2>More</h2><div id=mo class=grid></div></section>
+/* Hub = a phone's home screen: open tab on top, big app icons, switches and tools at the bottom (sideways: at the right) */
+#hub:not([hidden]){display:flex;flex-direction:column;height:calc(100vh - 24px);gap:10px}#hub [hidden]{display:none!important}
+.ic{flex:none;width:28px;height:28px;border-radius:7px;background:#3b4350;color:#fff;display:flex;align-items:center;justify-content:center;font-weight:700;position:relative;overflow:hidden}.ic:has(img){background:none;color:transparent}.ic img{position:absolute;inset:0;width:100%;height:100%;border-radius:4px}
+.nm{min-width:0;overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;line-height:1.3;overflow-wrap:break-word}
+.gl{width:24px;height:24px;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.bt{display:flex;align-items:center;justify-content:center;gap:8px;height:44px;box-sizing:border-box;padding:0 12px;border-radius:12px;background:#2a2e35;color:#fff;font:600 15px system-ui;text-transform:none;letter-spacing:0;white-space:nowrap}.bt.off{color:#8b939e}.acts{display:flex;gap:8px}
+#nv{font-size:12px;line-height:14px;margin:-8px 0 -6px;text-align:center;color:#8fb8ff}#top1{display:flex;gap:8px}#cur{flex:1;min-width:0;display:flex;align-items:center;gap:12px;min-height:58px;padding:0 12px;border-radius:14px;background:#1f2a3d;font-size:17px}#cur>span:nth-child(2){flex:1;min-width:0}#cur small{display:block;color:#b9cdf0;font-size:14px}#cur .nm{-webkit-line-clamp:1}#top1 .bt{height:58px;width:58px;padding:0;gap:0;border-radius:14px;font-size:0;background:#4c8dff}#top1 .bt.off{background:#2a2e35}
+/* only the icons scroll */
+#bm{display:grid;grid-template-columns:repeat(3,1fr);gap:12px 6px;align-content:start;flex:1;min-height:0;overflow:hidden auto;margin:0 -16px -10px;padding:8px 16px 0}#bm::-webkit-scrollbar{width:4px}#bm::-webkit-scrollbar-thumb{background:#5a6472;border-radius:2px}#bm>small{grid-column:1/-1;text-align:center;padding:20px}
+.app{position:relative;display:flex;flex-direction:column;align-items:center;gap:6px;text-align:center;font-size:16px;color:#fff;min-height:112px}.app .ic{width:66px;height:66px;border-radius:18px;background:#2a2f38!important;font-size:26px}.app .ic img{inset:13px;width:40px;height:40px;border-radius:6px}.app .nm{padding:0 1px;max-width:100%}
+#bm.many{grid-template-columns:repeat(4,1fr);gap:0 4px}.many .app{min-height:100px;font-size:14px}.many .ic{width:58px;height:58px}.many .ic img{inset:11px;width:36px;height:36px}
+#ed .ic{background:none!important;box-shadow:inset 0 0 0 2px #4a515b;color:#c3cad3}#ed.on .ic{background:#4c8dff!important;color:#fff;box-shadow:none}
+.edit .site::after{content:'\00d7';position:absolute;right:4px;top:-6px;width:26px;height:26px;border-radius:13px;background:#e5484d;color:#fff;font:700 20px/24px system-ui;text-align:center}
+#dock{flex:none;margin:0 -16px -12px;padding:12px 16px;background:#1b1e23;border-radius:18px 18px 0 0;display:grid;gap:8px}
+#qs{display:grid;grid-template-columns:1fr 1fr;gap:8px}#qs div{display:flex;align-items:center;gap:8px;background:#2a2e35;border-radius:12px;min-height:50px;box-sizing:border-box;padding:0 10px;font-size:15px;color:#fff}#qs span{flex:1;min-width:0}#qs .yes{background:#24457c}
+#mo{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}#mo div{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;min-height:54px;font-size:14px;color:#fff}#mo .gl{color:#8fb8ff}
+#tl{display:grid;gap:8px;margin-top:8px}.tb{display:flex;align-items:center;gap:10px;background:#1f2a3d;border-radius:12px;min-height:50px;padding-left:12px;box-sizing:border-box}.tb.on{box-shadow:inset 0 0 0 2px #4c8dff}.tb .nm{flex:1}.tb .x{flex:none;align-self:stretch;width:46px;display:flex;align-items:center;justify-content:center;color:#d5dbe2}
+@media(orientation:landscape){#hub:not([hidden]){display:grid;grid-template-columns:1fr 252px;grid-template-rows:auto 1fr;gap:10px 16px}#nv{position:absolute;left:0;right:0;top:0;margin:0}#top1{grid-column:2;grid-row:1}#hub #bm{grid-column:1;grid-row:1/3;grid-template-columns:repeat(5,1fr);gap:14px 0;margin:-12px 0 -12px -16px;padding-top:16px}#bm .app{font-size:14px;min-height:128px}#bm:not(.many) .ic{width:74px;height:74px}#bm:not(.many) .ic img{inset:15px;width:44px;height:44px}
+#dock{grid-column:2;grid-row:2;margin:0;border-radius:14px;padding:10px;align-content:start}#qs{grid-template-columns:1fr}#mo{grid-template-columns:1fr 1fr;gap:4px}#mo div{min-height:46px;gap:2px}#qs div{min-height:42px}#tl{grid-template-columns:1fr 1fr}}
+.sw{flex:none;width:44px;height:26px;border-radius:13px;background:#4a515b;position:relative}.sw::after{content:'';position:absolute;left:3px;top:3px;width:20px;height:20px;border-radius:10px;background:#fff}.yes .sw{background:#4c8dff}.yes .sw::after{left:21px}</style>
+)HTML" LR"HTML(<section id=hub><div id=nv hidden>There is a new version for the browser mod</div><div id=top1><div id=cur></div></div><div id=bm></div><div id=dock><div id=qs></div><div id=mo></div></div></section>
+<section id=tabs hidden><h2 class=hd><span></span><div class=acts id=ta></div></h2><div id=tl></div></section>
 <section id=media hidden><h2>Camera for websites</h2><div id=ca></div>
 <p class=help>While the phone's Camera app is open, websites get its picture instead.</p>
 <h2>Screen sharing</h2><div id=sh></div>
 <h2>Audio input for websites</h2><div id=au></div>
 <p class=help>Used the next time a website turns its camera or microphone on.</p></section>
-<section id=perms hidden><h2>Site permissions</h2><div id=pe></div></section>
-<section id=past hidden><h2 class=hd>History<button class=new id=dh>Delete all</button></h2><div id=hi></div></section>
-<section id=keys hidden><h2>Controls</h2><div id=ct></div></section>
+<section id=perms hidden><div id=pe></div></section>
+<section id=past hidden><h2 class=hd><span></span><button class=new id=dh>Delete all</button></h2><div id=hi></div></section>
+<section id=keys hidden><div id=st class=row><span>Stand still while browsing</span><b class=sw></b></div><div id=lk class=row><span>Don't look around</span><b class=sw></b></div><div id=ct></div></section>
 <script>%GO%
 const D=%DATA%;
 // Sub pages; the plugin has to know when one is open, because Back then returns to the hub.
-function page(id){for(const s of document.querySelectorAll('section'))s.hidden=s.id!=id;scrollTo(0,0);P('sub\t'+(id=='hub'?'':id))}
-[['past','History','M12 7v5l3 2M21 12a9 9 0 1 1-3-6.7M21 3v5h-5'],['media','Camera, sound','M3 7h12v10H3zM15 11l6-3v8l-6-3'],['perms','Permissions','M6 11h12v9H6zM8 11V8a4 4 0 0 1 8 0v3'],['keys','Controls','M7 7h10a5 5 0 0 1 0 10H7A5 5 0 0 1 7 7zM8 10v4M6 12h4M16 12h.01']].forEach(([id,txt,d])=>{
- const c=el('div','card',txt,()=>page(id));c.insertAdjacentHTML('afterbegin','<svg viewBox="0 0 24 24"><path d="'+d+'"/></svg>');mo.append(c)});
+function page(id){for(const s of document.querySelectorAll('section'))s.hidden=s.id!=id;scrollTo(0,0);P('sub\t'+({tabs:'Tabs',past:'History',media:'Camera, sound',perms:'Site permissions',keys:'Controls'}[id]||''))}
+const svg=d=>'<svg class=gl viewBox="0 0 24 24"><path d="'+d+'"/></svg>',glyph=(e,d)=>(e.insertAdjacentHTML('afterbegin',svg(d)),e);
+[['past','History','M12 7v5l3 2M21 12a9 9 0 1 1-3-6.7M21 3v5h-5'],['media','Cam, sound','M3 7h12v10H3zM15 11l6-3v8l-6-3'],['perms','Permissions','M6 11h12v9H6zM8 11V8a4 4 0 0 1 8 0v3'],['keys','Controls','M7 7h10a5 5 0 0 1 0 10H7A5 5 0 0 1 7 7zM8 10v4M6 12h4M16 12h.01']].forEach(([id,txt,d])=>mo.append(glyph(el('div','',txt,()=>page(id)),d)));
+[['ads','Ad blocker'],['desk','Desktop site']].forEach(([k,txt])=>{const e=el('div',D[k]?'yes':'','',()=>{e.classList.toggle('yes');P(k)});e.append(el('span','',txt),el('b','sw'));qs.append(e)});
 const X=fn=>{const e=el('div','x','',fn);e.innerHTML='<svg viewBox="0 0 16 16"><path d="M3 3l10 10M13 3L3 13"/></svg>';return e};
 function el(tag,cls,txt,fn){const e=document.createElement(tag);if(cls)e.className=cls;if(txt)e.textContent=txt;if(fn)e.onclick=fn;return e}
-D.tabs.forEach((t,i)=>{const r=el('div','row'+(i==D.active?' on':''),'',()=>P('tab\t'+i));
- r.append(el('span','',t[0]||t[1]||'New tab'),X(e=>{e.stopPropagation();P('close\t'+i)}));tabs.append(r)});
-nt.onclick=()=>P('new');if(D.tabs.length>7){nt.disabled=true;nt.textContent='Limit: 8 tabs'}
+const host=u=>{try{const h=new URL(u).hostname;return /^https?:/i.test(u)&&/\.[a-z]{2,}$/i.test(h)?h:''}catch{return ''}};
+// Titles made short: no "(3)" counter, no separators, no site name at the end (the icon shows it); the start page of a site is just its name.
+function nice(t,u){t=(t||'').replace(/^\(\d+\+?\)\s*/,'');const n=host(u).split('.').slice(0,-1).sort((a,b)=>b.length-a.length)[0]||'',p=t.split(/\s+[|\-\u2013\u2014\u00b7]\s+/),i=n?t.toLowerCase().indexOf(n):-1;
+ if(i>=0&&/^https?:\/\/[^\/]+\/?$/i.test(u))return t.substr(i,n.length);if(n&&p.length>1&&p[p.length-1].toLowerCase()==n)p.pop();return p.join(' ').trim()||host(u)||'New tab'}
+// Many sites have no usable /favicon.ico (Discord, Instagram), so Google's icon service gets the host name; never localhost or an IP.
+function ico(u,t){const e=el('span','ic',t[0].toUpperCase()),h=host(u);if(h){const i=new Image;i.onerror=()=>i.remove();i.src='https://www.google.com/s2/favicons?sz=128&domain='+h;e.append(i)}return e}
+const full=D.tabs.length>7,plus=()=>glyph(el('div','bt'+(full?' off':''),full?'Limit: 8 tabs':'New tab',full?null:()=>P('new')),'M12 5v14M5 12h14');
+{const [t,u]=D.tabs[D.active]||['',''],n=nice(t,u),s=el('span');s.append(el('span','nm',n),el('small','',D.tabs.length==1?'1 tab open':D.tabs.length+' tabs open'));cur.append(ico(u,n),s);cur.insertAdjacentHTML('beforeend',svg('M9 5l7 7-7 7'));cur.onclick=()=>page('tabs');top1.append(plus())}
+if(D.closed)ta.append(glyph(el('div','bt','Reopen',()=>P('reopen')),'M4 12a8 8 0 1 0 3-6M4 4v5h5'));ta.append(plus());
+D.tabs.forEach(([t,u],i)=>{const n=nice(t,u),r=el('div','tb'+(i==D.active?' on':''),'',()=>P('tab\t'+i));r.append(ico(u,n),el('span','nm',n),X(e=>{e.stopPropagation();P('close\t'+i)}));tl.append(r)});
 function pick(box,list,cur,cmd){list.forEach(([v,txt])=>{const e=el('div','row'+(v==cur?' on':''),'',()=>{for(const x of box.children)x.className='row';e.className='row on';P(cmd+'\t'+v)});e.append(el('span','',txt));box.append(e)})}
 pick(ca,[['phone','Gameplay'],['off','Off (real webcams only)']],D.cam,'cam');
 pick(sh,[['game','Gameplay with sound'],['phone','Phone screen, no sound']],D.scr,'scr');
@@ -175,42 +259,69 @@ pick(au,[['site','Website decides'],...D.mics.map(m=>['mic:'+m[0],m[0]]),['game'
 if(!D.perms.length)pe.append(el('small','','No website has asked yet'));
 D.perms.forEach(x=>{const e=el('div','row');const [k,o]=x[1].split(' '),w=el('div');w.append(el('span','',o.replace('https://','')),el('small','',({phonecam:'Gameplay camera',gameaudio:'Game audio',microphone:'Real microphone',webcam:'Real webcam'})[k]));
  e.append(w,el('small','',x[0]=='allow'?'Allowed':'Blocked'),X(()=>{e.remove();P('forget\t'+x[1])}));pe.append(e)});
-const nobm=()=>{if(!bm.children.length){ed.hidden=true;bm.append(el('small','','Nothing yet'))}};
-ed.onclick=()=>ed.classList.toggle('on',bm.classList.toggle('edit'));
-D.bm.forEach(b=>{const c=el('div','card',b[0]||b[1],()=>{if(!bm.classList.contains('edit'))return P('go\t'+b[1]);P('unbm\t'+b[1]);c.remove();nobm()}),h=(b[1].match(/^https?:\/\/([^\/:?#]+\.[a-z]{2,})(?=[\/:?#]|$)/i)||[])[1];
- // Many sites have no usable /favicon.ico (Discord, Instagram), so Google's icon service gets the host name; never localhost or an IP.
- if(h){const i=new Image;i.onerror=()=>i.remove();i.src='https://www.google.com/s2/favicons?sz=64&domain='+h;c.prepend(i)}bm.append(c)});nobm();
+const ed=el('div','app','',()=>ed.classList.toggle('on',bm.classList.toggle('edit'))),nobm=()=>{if(!bm.querySelector('.site')){ed.remove();bm.append(el('small','','Nothing yet. The star in the address bar adds a page.'))}};ed.id='ed';{const q=el('span','ic');q.innerHTML=svg('M4 20l1-5L16 4l4 4L9 19zM13 7l4 4');ed.append(q,el('span','nm','Edit'))}
+D.bm.forEach(([t,u])=>{const n=nice(t,u),c=el('div','app site','',()=>{if(!bm.classList.contains('edit'))return P('go\t'+u);P('unbm\t'+u);c.remove();nobm()});c.append(ico(u,n),el('span','nm',n));bm.append(c)});if(D.bm.length>8)bm.className='many';bm.append(ed);nobm();
 const none=()=>{dh.hidden=true;hi.replaceChildren(el('small','','Nothing yet'))};if(!D.hist.length)none();
 let sure=false;dh.onclick=()=>{if(sure){P('clearhist');return none()}sure=true;dh.textContent='Really delete all?'};
 // (x) = round button, [x] = key
-const KEYS=[['Cursor','Stick(L)','[&larr;][&uarr;][&darr;][&rarr;]'],['Click','(A)','[Enter]'],['Select text','Hold(A)Stick(L)',''],['Scroll','Stick(R)','[PgUp][PgDn]'],['Zoom','[LB][RB]','[Ctrl][+][-]'],
-['Back','(B)','[Backspace]'],['Menu','(Y)','[Home]'],['Reload','','[F5]'],['New tab','','[Ctrl][T]'],['Close tab','','[Ctrl][W]'],['Address bar','','[Ctrl][L]'],['Leave text field','','[&uarr;][&darr;]'],['Close browser','Hold(B)','[End]'],['Leave, keep running','Hold(Y)','Hold[Y]']]
+const KEYS=[['Cursor','Stick(L)','Mouse [&larr;][&uarr;][&darr;][&rarr;]'],['Click','(A)','Left click [Enter]'],['Select text','Hold(A)Stick(L)','Hold left and move'],['Scroll','Stick(R)','Wheel [PgUp][PgDn]'],['Zoom','[LB][RB]','[Ctrl][+][-]'],
+['Back','(B)','Right click [Backspace]'],['Menu','(Y)','[Home]'],['Reload','','[F5]'],['Screen keyboard','(X)',''],['New tab','','[Ctrl][T]'],['Reopen tab','','[Ctrl][Shift][T]'],['Close tab','','[Ctrl][W]'],['Address bar','','[Ctrl][L]'],['Leave text field','','[&uarr;][&darr;]'],['Close browser','Hold(B)','[End]'],['Leave, keep running','Hold(Y)','Hold[Y]']]
 ;
 // Only the controls of the device in use (pad = 1 controller, 0 keyboard); the plugin calls this again when it changes.
 function scheme(pad){ct.replaceChildren();for(const k of KEYS){const x=k[pad?1:2];if(!x)continue;const e=el('span');e.innerHTML=x.replace(/\[(.+?)\]/g,'<kbd>$1</kbd>').replace(/\((.+?)\)/g,'<kbd class=o>$1</kbd>');ct.append(el('div','',k[0]),e)}}
 scheme(D.pad);
+st.classList.toggle('yes',!!D.still);st.onclick=()=>{st.classList.toggle('yes');P('still')};
+lk.classList.toggle('yes',!!D.look);lk.onclick=()=>{lk.classList.toggle('yes');P('look')};
 D.hist.forEach(h=>{const r=el('div','row','',()=>P('go\t'+h[1]));r.append(el('span','',h[0]||h[1]));hi.append(r)});
+nv.hidden=!D.news;
+if(D.list)page('tabs');
 </script>)HTML";
 
 // Injected into every document. Clicks, wheel and typing are real input (DevTools protocol, see below);
 // these helpers only answer questions and handle the selection. ca() = arrow keys the text field can use:
 // 1 = left and right, 2 = up, 4 = down (not in an empty field, nor up / down where the text ends).
 static const wchar_t* HELPERS = LR"JS(addEventListener('DOMContentLoaded',()=>{const s=document.createElement('style');s.textContent='::-webkit-scrollbar{width:0;height:0}input,textarea,[contenteditable]{caret-color:#4c8dff!important}';document.head&&document.head.append(s)});
+if(window!==top&&window.chrome&&chrome.webview){const W=chrome.webview,say=W.postMessage.bind(W);addEventListener('focusin',()=>say('gta\tfield\t'+(__vb.kb()+1)),true);addEventListener('focusout',()=>say('gta\tfield\t0'),true)}
 window.__vb={
 ed(e){e=e||document.activeElement;while(e&&e.shadowRoot&&e.shadowRoot.activeElement)e=e.shadowRoot.activeElement;return !!e&&(e.isContentEditable||/^(INPUT|TEXTAREA|SELECT)$/.test(e.tagName))},
 sel(){const a=document.activeElement;if(this.ed(a)&&a.selectionStart!=null)return a.value.substring(a.selectionStart,a.selectionEnd);return String(getSelection())},
 ca(){let e=document.activeElement;while(e&&e.shadowRoot&&e.shadowRoot.activeElement)e=e.shadowRoot.activeElement;if(!e)return 0;
 if(e.isContentEditable)return e.textContent?1:0;if(!e.value)return 0;if(e.tagName=='TEXTAREA')return 1|(e.selectionStart>0?2:0)|(e.selectionEnd<e.value.length?4:0);
 return e.tagName=='INPUT'&&/^(text|search|url|tel|password|email|number)$/.test(e.type)?1:0},
+// For the on-screen keyboard: -1 = no text field has the focus, else where it ends (CSS px from the top); 1e5 + its top = a frame,
+// which tells the plugin itself (below)
+kb(){let e=document.activeElement;while(e&&e.shadowRoot&&e.shadowRoot.activeElement)e=e.shadowRoot.activeElement;
+if(e&&e.tagName=='IFRAME')return 1e5+Math.max(0,Math.round(e.getBoundingClientRect().top));if(!e||e.disabled||e.readOnly||!(e.isContentEditable||e.tagName=='TEXTAREA'||e.tagName=='INPUT'&&!/^(checkbox|radio|button|submit|reset|range|color|file|image|hidden)$/.test(e.type)))return -1;
+return Math.max(0,Math.round(e.getBoundingClientRect().bottom))},
 copy(cut){const s=this.sel();if(cut&&s)document.execCommand('delete');return s||(cut?'':location.href)},
 all(){const a=document.activeElement;if(this.ed(a)&&a.select)a.select();else document.execCommand('selectAll')},
-// Instagram reels, d = 1 next, -1 previous, 0 only ask. 0 = no reel here (scroll normally), 1 = done, 2 = needs a finger swipe.
-reel(d){if(!/(^|\.)instagram\.com$/.test(location.hostname)||!/^\/(reels?|direct)\b/.test(location.pathname))return 0;
+// Instagram reels and TikTok's phone site (a .swiper, moves only by finger), d = 1 next, -1 previous, 0 only ask. 0 = no reel here (scroll normally), 1 = done, 2 = needs a finger swipe.
+reel(d){const T=/(^|\.)tiktok\.com$/.test(location.hostname)&&!!document.querySelector('.swiper');if(!T&&(!/(^|\.)instagram\.com$/.test(location.hostname)||!/^\/(reels?|direct)\b/.test(location.pathname)))return 0;
 const H=innerHeight,vs=[...document.querySelectorAll('video')].map(v=>[v,v.getBoundingClientRect()]).filter(([v,r])=>r.width>=innerWidth*.6&&r.height>=H*.6).sort((a,b)=>a[1].top-b[1].top);
-let c=-1;vs.forEach(([v,r],i)=>{if(r.bottom>0&&r.top<H&&(c<0||Math.abs(r.top)<Math.abs(vs[c][1].top)))c=i});if(c<0)return 0;if(!d)return 1;
+let c=-1;vs.forEach(([v,r],i)=>{if(r.bottom>0&&r.top<H&&(c<0||Math.abs(r.top)<Math.abs(vs[c][1].top)))c=i});if(c<0)return 0;if(!d)return 1;if(T)return 2;
 let s=vs[c][0].parentElement;while(s&&!(s.scrollHeight>s.clientHeight+20&&/auto|scroll/.test(getComputedStyle(s).overflowY)))s=s.parentElement;s=s||document.scrollingElement;
 const top=s===document.scrollingElement?0:Math.max(0,s.getBoundingClientRect().top),n=vs[c+d],y=s.scrollTop;
 s.scrollBy({top:n?n[1].top-top:d*vs[c][1].height,behavior:'instant'});return s.scrollTop!==y||d<0&&y<=0?1:2}};)JS";
+
+// The list of a <select> is a window of its own that no picture shows, so the page gets a list like Android's.
+// In a shadow root (styles of the site stay out), top layer, inside an open modal <dialog> (all else is inert there).
+// ponytail: date, time and colour pickers are not replaced; date and time can be typed.
+static const wchar_t* PICK_JS = LR"JS((()=>{let open=null;
+const css='position:fixed;inset:0;width:100%;height:100%;max-width:none;max-height:none;margin:0;padding:0;border:0;z-index:2147483647;background:rgba(0,0,0,.6);display:block';
+const shut=()=>{if(open)open.remove();open=null};
+addEventListener('pagehide',shut);
+addEventListener('mousedown',e=>{const s=e.composedPath()[0]?.closest?.('select');if(!e.isTrusted||e.button||!s||s.multiple||s.size>1||s.disabled)return;
+e.preventDefault();e.stopImmediatePropagation();shut();
+const box=document.createElement('div'),r=box.attachShadow({mode:'open'}),list=document.createElement('div'),t0=Date.now();box.setAttribute('data-vb-pick','');box.style.cssText=css;
+list.style.cssText='position:absolute;left:16px;right:16px;top:50%;transform:translateY(-50%);max-height:86%;overflow:auto;overscroll-behavior:contain;background:#1b1e23;color:#eee;border-radius:14px;padding:6px 0;font:17px/1.3 system-ui;text-align:left';
+const row=(txt,st)=>{const d=document.createElement('div');d.textContent=txt;d.style.cssText='padding:12px 18px;overflow-wrap:anywhere;'+st;list.append(d);return d};let group=null,cur=null;
+[...s.options].forEach((o,i)=>{const g=o.parentElement.tagName=='OPTGROUP'?o.parentElement:null;if(o.hidden||g&&g.hidden)return;if(g&&g!==group)row(g.label,'color:#a3abb5;font-size:14px;padding-bottom:4px');group=g;
+const no=o.disabled||g&&g.disabled,on=i==s.selectedIndex,d=row(o.label||o.text||String.fromCharCode(160),(no?'color:#6d757f;':'')+(on?'background:#2b3a55;':''));d.dataset.i=i;if(on)cur=d;
+d.onclick=()=>{if(no||Date.now()-t0<250)return;shut();if(s.selectedIndex==i)return;s.selectedIndex=i;for(const n of ['input','change'])s.dispatchEvent(new Event(n,{bubbles:true,composed:n=='input'}))}});
+r.append(list);for(const n of ['mousedown','mouseup','pointerdown','pointerup','click','wheel'])box.addEventListener(n,v=>v.stopPropagation(),{passive:true});
+box.addEventListener('click',v=>{if(v.composedPath()[0]===box&&Date.now()-t0>250)shut()});
+let host=null;for(let n=s;n;n=n.parentNode||n.host)if(n.matches?.('dialog:modal')){host=n;break}
+(host||document.fullscreenElement||document.body).append(box);try{box.popover='manual';box.showPopover()}catch{}open=box;cur?.scrollIntoView({block:'center'})},true)})();)JS";
 
 // Video sites start every clip muted. Unmute the one in the middle of the screen, until the user mutes one with the
 // site's own button; every other clip on the page is muted, so the last reel is not heard under the new one.
@@ -229,6 +340,21 @@ addEventListener('playing',()=>setTimeout(sync),true);setInterval(sync,150)})();
 
 // Instagram sizes a reel opened from a chat as 9:16 from its height. This phone is shorter than a real one, so the box
 // ends before the right edge and cuts off the buttons there: stretch such boxes to the whole width, same height.
+// Fullscreen: Chromium says "not granted" to a hidden window unless it is always allowed (see session), and for some seconds after
+// leaving it. So: only after a click of the player (always allowed would mean without one), and asked again for a while.
+static const wchar_t* FULL_JS = LR"JS((()=>{const E=Element.prototype,real=E.requestFullscreen;if(!real)return;
+E.requestFullscreen=async function(o){if(!navigator.userActivation.isActive)throw new TypeError('Permissions check failed');
+for(let end=Date.now()+7000;;){try{return await real.call(this,o)}catch(e){if(!/not granted/.test(e)||Date.now()>end||!this.isConnected)throw e}await new Promise(r=>setTimeout(r,250))}};
+const old=function(){this.requestFullscreen().catch(()=>{})};E.webkitRequestFullscreen=E.webkitRequestFullScreen=old;const V=HTMLVideoElement.prototype;V.webkitEnterFullscreen=V.webkitEnterFullScreen=old})())JS";
+
+// Android's older way to ask how the phone is held; screen.orientation itself comes from tell_turn().
+static const wchar_t* ORIENT_JS = LR"JS((()=>{const o=screen.orientation;if(!o||'orientation' in window||!/Android/.test(navigator.userAgent))return;let h=null;
+Object.defineProperty(window,'orientation',{get:()=>o.angle,configurable:true,enumerable:true});
+Object.defineProperty(window,'onorientationchange',{get:()=>h,set:f=>{h=typeof f=='function'?f:null},configurable:true,enumerable:true});
+// On a phone the window is the page; here it would be PC pixels, and YouTube sizes its fullscreen video by it.
+for(const k of ['Width','Height'])Object.defineProperty(window,'outer'+k,{get:()=>window['inner'+k],configurable:true,enumerable:true});
+addEventListener('orientationchange',e=>{if(h)h.call(window,e)});o.addEventListener('change',()=>dispatchEvent(new Event('orientationchange')))})())JS";
+
 static const wchar_t* WIDE_JS = LR"JS((()=>{if(top!==window||!/(^|\.)instagram\.com$/.test(location.hostname))return;
 setInterval(()=>{const W=innerWidth;document.querySelectorAll('video').forEach(v=>{for(let e=v;e&&e!==document.body;e=e.parentElement){
 const a=e.getBoundingClientRect();if(a.width>W-3||a.width<W*.6||Math.abs(a.left)>2||a.height<innerHeight*.6)continue;
@@ -254,7 +380,7 @@ const put=(kind,make)=>{let d;for(const w of sinks[kind])if(w.desiredSize>0){d=d
 const closed=()=>{if(!card){card=new OffscreenCanvas(CW,CH);const c=card.getContext('2d');c.fillStyle='#101317';c.fillRect(0,0,CW,CH);c.fillStyle='#fff';c.textAlign='center';
  c.font='600 44px system-ui';c.fillText('No picture',CW/2,CH/2-10);c.font='28px system-ui';c.fillStyle='#8a929c';c.fillText('The game is minimized',CW/2,CH/2+44)}return card};
 const now=()=>Math.round(performance.now()*1000);
-let sc=null,chain=Promise.resolve();
+let sc=null,wide=false,chain=Promise.resolve();
 const paint=f=>{if(!sc){sc=new OffscreenCanvas(SW,SH).getContext('2d',{alpha:false});sc.fillStyle='#101317';sc.fillRect(0,0,SW,SH)}f(sc)};
 const show=()=>{if(sc)put('screen',()=>new VF(sc.canvas,{timestamp:now()}))};
 const text=(c,a,b)=>{c.fillStyle='#101317';c.fillRect(0,0,SW,SH);c.textAlign='center';c.fillStyle='#fff';c.font='600 44px system-ui';c.fillText(a,SW/2,SH/2-10);c.fillStyle='#8a929c';c.font='26px system-ui';c.fillText(b,SW/2,SH/2+44)};
@@ -263,7 +389,7 @@ W.addEventListener('message',e=>{const d=e.data;if(!d||!d.gta)return;
  if(d.gta=='r'){const f=wait.get(d.id);wait.delete(d.id);if(f)f(d)}
  else if(d.gta=='s'){  // phone screen: a new JPEG of the page or the bar, or (i<0) twice a second "still the same" / "closed"
   const j=d.i<0||!buf?null:new Blob([new Uint8Array(buf,3*PIC+100*SND+d.i*SHOT,d.n).slice()],{type:'image/jpeg'});
-  chain=chain.then(async()=>{if(j){const b=await createImageBitmap(j);paint(c=>c.drawImage(b,0,d.bar?0:SBAR));b.close()}else if(!d.on)paint(c=>text(c,'Phone screen is off','Open the Browser or Camera app'));show()}).catch(()=>{})}
+  chain=chain.then(async()=>{if(j){const b=await createImageBitmap(j);paint(c=>{const w=b.width>SW,k=SW/b.width,t=(SH-SW*k)/2;if(w!=wide){wide=w;c.fillStyle='#101317';c.fillRect(0,0,SW,SH)}const o=d.bar||b.height==(w?SW:SH)?0:SBAR;w?c.drawImage(b,0,t+o*k,SW,b.height*k):c.drawImage(b,0,o)});b.close()}else if(!d.on)paint(c=>text(c,'Phone screen is off','Open the Browser or Camera app'));show()}).catch(()=>{})}
  else if(d.gta=='v'&&d.s&&buf){const f=new VF(new Uint8Array(buf,d.i*PIC,PIC),{format:'BGRX',codedWidth:CW,codedHeight:CH,timestamp:now()});
   paint(c=>{c.fillStyle='#000';c.fillRect(0,0,SW,SH);c.drawImage(f,(CW-CH)/2,0,CH,CH,0,(SH-SW)/2,SW,SW)});show();if(d.c)put('cam',()=>f.clone());f.close()}
  else if(d.gta=='v')put('cam',()=>d.i<0||!buf?new VF(closed(),{timestamp:now()}):new VF(new Uint8Array(buf,d.i*PIC,PIC),{format:'BGRX',codedWidth:CW,codedHeight:CH,timestamp:now()}));
@@ -445,13 +571,26 @@ static std::wstring title(ICoreWebView2* v) {
     return r;
 }
 
+static std::wstring address(Tab* t) {  // "" = an empty page
+    std::wstring u = t->later.empty() ? source(t->v) : t->later;
+    return u.rfind(L"about:", 0) == 0 ? L"" : u;
+}
+static std::wstring name(Tab* t) { return t->later.empty() ? title(t->v) : t->later_title; }
+
 static void js(ICoreWebView2* v, const std::wstring& code) { if (v) v->ExecuteScript(code.c_str(), nullptr); }
 
 static std::wstring live_text();
+static struct { Tab* t; ICoreWebView2ScriptDialogOpeningEventArgs* a; ICoreWebView2Deferral* d; } g_dialog;  // the website's open alert / confirm / prompt; t = null: none
 static bool g_picking;     // the camera roll is open instead of the menu
-static int g_bar_gen = 1;  // bumps whenever the bar picture should be re-captured
-static ULONGLONG g_bar_until;  // look again until then: scripts and input reach the picture a little later
-static void bar_changed() { g_bar_gen++; g_bar_until = GetTickCount64() + 400; }
+struct Strip {  // a small picture that seldom changes: address bar, on-screen keyboard
+    const wchar_t* kind; long long want = -1, written = -1;
+    int gen = 1, done = 0;             // gen bumps whenever it should be captured again; done = the last captured one (0 = send a fresh picture)
+    ULONGLONG until = 0, cap = 0;      // look again until then: scripts and input reach the picture a little later; running capture
+    size_t hash = 0;
+    void changed() { gen++; until = GetTickCount64() + 400; }
+};
+static Strip g_barpic{L"bar"}, g_kbpic{L"kb"};
+static void bar_changed() { g_barpic.changed(); }
 
 static void emit(std::string_view name, const char* json) {
     if (!g_host || g_host->size < offsetof(vise_host_api_v1, emit_event) + sizeof(void*) || !g_host->emit_event) return;
@@ -467,6 +606,38 @@ static void set_arrows(int bits, bool force = false) {
     char j[30]; sprintf_s(j, "{\"arrows\":%d}", bits);
     emit("browser_keys", j);
 }
+// The on-screen keyboard. Luau draws its picture and moves the page up by g_kb_pan px, so that the text field stays visible.
+static bool g_kb_open, g_kb_manual;   // manual: opened with X, stays without a known text field (fields in frames of other sites)
+static int g_kb_pan, g_kb_cols = 10, g_kb_miss;
+static std::string g_kb_rows;         // widths of the keys, "1,1,1|1.5,1": Luau marks the chosen key
+static const int KB_WAIT = 4000;      // ms after a click: slow sites, or a new page that focuses its search field
+static ULONGLONG g_kb_may;            // a click may open it until then: some sites give the focus late
+static HKL g_kb_layout;               // the letters on it
+static void kb_emit() {
+    emit("browser_kb", (std::string("{\"open\":") + (g_kb_open ? "true" : "false") + ",\"pan\":" + std::to_string(g_kb_pan) + ",\"cols\":" + std::to_string(g_kb_cols) + ",\"rows\":\"" + g_kb_rows + "\"}").c_str());
+}
+static void kb_show(bool open, int pan, bool force = false) {
+    if (open && !g_kb) return;
+    g_kb_may = 0; g_kb_miss = 0;
+    if (!open) g_kb_manual = false;
+    HKL now = GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), nullptr));
+    if (open && !g_kb_open && now != g_kb_layout) {
+        g_kb_layout = now;
+        size_t most = 10; std::wstring arg;
+        for (auto [a, b, extra] : {std::tuple{0x10, 0x1B, 0}, {0x1E, 0x28, 0}, {0x2C, 0x34, 3}}) {  // the letter keys, row by row
+            std::wstring row; BYTE ks[256] = {}; wchar_t ch[8];
+            for (UINT sc = a; sc <= (UINT)b; sc++) if (UINT vk = MapVirtualKeyExW(sc, MAPVK_VSC_TO_VK_EX, now); vk && ToUnicodeEx(vk, sc, ks, ch, 8, 4, now) == 1 && IsCharAlphaW(ch[0])) row += ch[0];
+            most = max(most, row.size() + extra);
+            arg += (arg.empty() ? L"" : L",") + js_str(row);
+        }
+        g_kb_cols = (int)most;
+        js(g_kb, L"set([" + arg + L"])");
+    }
+    if (open == g_kb_open && pan == g_kb_pan && !force) return;
+    if (open && !g_kb_open) { js(g_kb, L"sym=false;up=0;draw()"); g_kbpic.changed(); }
+    g_kb_open = open; g_kb_pan = open ? pan : 0;
+    kb_emit();
+}
 static void end_typing() { g_rep.stop(); g_arrows_check = 0; set_arrows(0); }
 static void set_focus(ICoreWebView2* v) {
     end_typing();
@@ -475,11 +646,10 @@ static void set_focus(ICoreWebView2* v) {
 }
 static void bar_update() {
     Tab* t = active_tab();
-    std::wstring u = t ? source(t->v) : L"";
-    if (u.rfind(L"about:", 0) == 0) u.clear();
+    std::wstring u = t ? address(t) : L"";
     wchar_t tail[120];
     swprintf(tail, 120, (L",menu:%d,star:%d,tabs:%d,load:%d,live:'" + live_text() + L"'})").c_str(), g_menu_open, find_entry(g_bm, u) >= 0 && !u.empty(), (int)g_tabs.size(), t && t->loading);
-    js(g_bar, L"upd({url:" + js_str(u) + L",host:" + js_str(g_menu_open ? (g_picking ? L"Camera roll" : L"") : host_of(u)) + tail);
+    js(g_bar, L"upd({url:" + js_str(u) + L",sub:" + js_str(g_sub ? g_sub_name : L"") + L",host:" + js_str(g_menu_open ? (g_dialog.t ? L"Message" : g_picking ? L"Camera roll" : L"") : host_of(u)) + tail);
     bar_changed();
 }
 
@@ -489,7 +659,21 @@ static void place(ICoreWebView2Controller* c, bool on) {
     c->put_IsVisible(TRUE);
     c->put_Bounds(on ? RECT{0, BAR, W, H} : RECT{W + 50, BAR, 2 * W + 50, H});
 }
+// Tabs from last time load when they are seen for the first time, not while the game starts.
+static void wake() {
+    Tab* t = active_tab();
+    if (!g_on || !t || t->later.empty()) return;
+    std::wstring u; u.swap(t->later);
+    t->v->Navigate(u.c_str());
+}
+static void fresh_pictures();
 static void show_views() {
+    wake();
+    Tab* at = active_tab();
+    if (bool f = at && at->full && !g_menu_open; f != g_full) {
+        g_full = f; BAR = f ? 0 : BAR_H; PH = H - BAR;
+        fresh_pictures();
+    }
     for (int i = 0; i < (int)g_tabs.size(); i++) place(g_tabs[i]->c, !g_menu_open && i == g_active);
     if (g_menuc) place(g_menuc, g_menu_open);
 }
@@ -497,11 +681,22 @@ static void show_views() {
 static std::vector<Entry> g_perm, g_media;  // permissions.tsv / media.tsv
 static std::wstring setting(const wchar_t* k, const wchar_t* def) { int i = find_entry(g_media, k); return i < 0 ? def : g_media[i].t; }
 
+// "Stand still while browsing": Luau then blocks walking while the browser is open. Told at every opening, it keeps nothing itself.
+// "Don't look around" (on by default) the same way for the camera.
+static void send_still() {
+    emit("browser_still", setting(L"still", L"off") == L"on" ? "{\"on\":true}" : "{\"on\":false}");
+    emit("browser_look", setting(L"look", L"on") == L"on" ? "{\"on\":true}" : "{\"on\":false}");
+}
+
+static void turn();
+static void send_turn() { emit("browser_turn", (std::string("{\"on\":") + (g_wide ? "true" : "false") + ",\"full\":" + (g_full ? "true" : "false") + "}").c_str()); }
+
 // The controls page shows the device used last.
 static void use_pad(bool pad) {
     if (pad == g_pad) return;
     g_pad = pad;
-    if (g_menu_open && !g_picking) js(g_menu, pad ? L"scheme(1)" : L"scheme(0)");
+    if (!pad) kb_show(false, 0);  // there is a real keyboard
+    if (g_menu_open && !g_picking && !g_dialog.t) js(g_menu, pad ? L"scheme(1)" : L"scheme(0)");
 }
 // Any button or stick. Uses the XInput the game has loaded (VISE's proxy); without one only A counts.
 static bool pad_moved() {
@@ -519,7 +714,7 @@ static bool pad_moved() {
     return false;
 }
 
-static void menu_render() {
+static void menu_render(bool list = false) {  // list: open at the page with the tabs
     if (!g_menu) return;
     g_sub = false;
     auto pairs = [](const std::vector<Entry>& v, size_t max) {
@@ -528,10 +723,11 @@ static void menu_render() {
         return r + L"]";
     };
     std::vector<Entry> tabs;
-    for (Tab* t : g_tabs) { std::wstring u = source(t->v); tabs.push_back({u.rfind(L"about:", 0) == 0 ? L"" : u, title(t->v)}); }
+    for (Tab* t : g_tabs) tabs.push_back({address(t), name(t)});
     std::vector<Entry> mics;
     for (auto& m : mic_names()) mics.push_back({L"", m});
-    std::wstring data = L"{pad:" + std::to_wstring(g_pad) + L",active:" + std::to_wstring(g_active) + L",tabs:" + pairs(tabs, MAX_TABS) +
+    Tab* at = active_tab();
+    std::wstring data = std::wstring(list ? L"{list:1,still:" : L"{still:") + (setting(L"still", L"off") == L"on" ? L"1" : L"0") + L",look:" + (setting(L"look", L"on") == L"on" ? L"1" : L"0") + L",news:" + (g_news ? L"1" : L"0") + L",desk:" + (at && at->want_desktop ? L"1" : L"0") + L",ads:" + (setting(L"ads", L"block") == L"block" ? L"1" : L"0") + L",closed:" + (g_closed.empty() || g_tabs.size() >= MAX_TABS ? L"0" : L"1") + L",pad:" + std::to_wstring(g_pad) + L",active:" + std::to_wstring(g_active) + L",tabs:" + pairs(tabs, MAX_TABS) +
                         L",cam:" + js_str(setting(L"cam", L"phone")) + L",scr:" + js_str(setting(L"scr", L"game")) + L",aud:" + js_str(setting(L"aud", L"site")) +
                         L",mics:" + pairs(mics, 12) + L",perms:" + pairs(g_perm, 60) + L",bm:" + pairs(g_bm, 40) + L",hist:" + pairs(g_hist, 30) + L"}";
     std::wstring html = repl(repl(MENU_HTML, L"%GO%", GO_JS), L"%DATA%", data);
@@ -598,7 +794,39 @@ static void roll_render() {
     g_menu->NavigateToString(repl(repl(ROLL_HTML, L"%GO%", GO_JS), L"%DATA%", d + L"]}").c_str());
 }
 
+static void dialog_answer(bool ok, const std::wstring& text) {  // the page waits until this
+    auto g = g_dialog;
+    if (!g.t) return;
+    g_dialog = {};
+    if (ok) { g.a->put_ResultText(text.c_str()); g.a->Accept(); }
+    g.d->Complete(); g.d->Release(); g.a->Release();
+}
+
+static void set_menu(bool open);
+static void page_dialog(Tab* t, ICoreWebView2ScriptDialogOpeningEventArgs* a) {
+    COREWEBVIEW2_SCRIPT_DIALOG_KIND k; LPWSTR p = nullptr;
+    if (FAILED(a->get_Kind(&k))) return;
+    if (k == COREWEBVIEW2_SCRIPT_DIALOG_KIND_BEFOREUNLOAD) { a->Accept(); return; }  // "leave this page?": the user just said so
+    if (!g_on || t != active_tab() || t->quiet || g_dialog.t) return;               // nobody sees it: Cancel, the page goes on
+    set_menu(false);
+    ICoreWebView2Deferral* d = nullptr;
+    if (!g_menu || FAILED(a->GetDeferral(&d)) || !d) return;
+    a->AddRef(); g_dialog = {t, a, d};
+    auto text = [&](HRESULT hr) { std::wstring r; if (SUCCEEDED(hr) && p) r = p; CoTaskMemFree(p); p = nullptr; return r.substr(0, 2000); };
+    std::wstring from = host_of(text(a->get_Uri(&p))), msg = text(a->get_Message(&p)), def = text(a->get_DefaultText(&p));
+    std::wstring data = L"{host:" + js_str(from.empty() ? L"This page" : from) + L",text:" + js_str(msg) + L",def:" + js_str(def) + L",again:" + (t->dialogs++ ? L"1" : L"0") +
+        L",kind:" + (k == COREWEBVIEW2_SCRIPT_DIALOG_KIND_ALERT ? L"'alert'}" : k == COREWEBVIEW2_SCRIPT_DIALOG_KIND_PROMPT ? L"'prompt'}" : L"'confirm'}");
+    g_menu->NavigateToString(repl(repl(DIALOG_HTML, L"%GO%", GO_JS), L"%DATA%", data).c_str());
+    g_menu_open = true; g_sub = false;
+    kb_show(false, 0);
+    set_focus(g_menu);
+    show_views();
+    bar_update();
+}
+
 static void set_menu(bool open) {
+    dialog_answer(false, L"");  // anything else than an answer = Cancel
+    kb_show(false, 0);
     g_menu_open = open;
     g_sub = false;
     if (!open) g_pick.v = nullptr;
@@ -625,17 +853,18 @@ static void setup_view(ICoreWebView2Controller* c, ICoreWebView2* v, RECT r, dou
         }
         s->put_AreDefaultContextMenusEnabled(FALSE);
         s->put_IsStatusBarEnabled(FALSE);
+        if (site) s->put_AreDefaultScriptDialogsEnabled(FALSE);  // see page_dialog
         s->Release();
     }
     v->AddScriptToExecuteOnDocumentCreated(HELPERS, nullptr);
-    if (site) { v->AddScriptToExecuteOnDocumentCreated(CAM_JS, nullptr); v->AddScriptToExecuteOnDocumentCreated(SOUND_JS, nullptr); v->AddScriptToExecuteOnDocumentCreated(WIDE_JS, nullptr); }
+    if (site) { v->AddScriptToExecuteOnDocumentCreated(PICK_JS, nullptr); v->AddScriptToExecuteOnDocumentCreated(CAM_JS, nullptr); v->AddScriptToExecuteOnDocumentCreated(SOUND_JS, nullptr); v->AddScriptToExecuteOnDocumentCreated(WIDE_JS, nullptr); v->AddScriptToExecuteOnDocumentCreated(ORIENT_JS, nullptr); v->AddScriptToExecuteOnDocumentCreated(FULL_JS, nullptr); }
     // The host window never gets real focus (the game keeps it), so tell Chromium the page is focused:
     // otherwise no text cursor is drawn in input fields and selections are grey.
     v->CallDevToolsProtocolMethod(L"Emulation.setFocusEmulationEnabled", L"{\"enabled\":true}",
         new Cb<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler, HRESULT, LPCWSTR>([](HRESULT, LPCWSTR) -> HRESULT { return S_OK; }));
 }
 
-static void create_tab(const std::wstring& url);
+static void create_tab(const std::wstring& url, const Entry* old = nullptr, std::function<void()> then = nullptr, ICoreWebView2* opener = nullptr);
 
 //////////////////////////////////////////////////////////// camera and microphone for websites
 
@@ -643,7 +872,7 @@ static void create_tab(const std::wstring& url);
 struct Live { Tab* t; ICoreWebView2Frame2* f; std::wstring origin; bool cam, game, screen; ICoreWebView2SharedBuffer* b; BYTE* p; int vi, ai, si; };
 static const size_t SHOT = 1 << 20, SHOTS_AT = 3 * (size_t)CAM_BYTES + 100 * sizeof(Packet);  // phone screen: 4 JPEGs of up to 1 MB
 // An open question to the user. `key` = "<kind> <origin>"; done(allowed) runs exactly once.
-struct Ask { int id; std::wstring key; Tab* t; ICoreWebView2Frame2* f; std::function<void(bool)> done; };
+struct Ask { int id; std::wstring key; Tab* t; ICoreWebView2Frame2* f; std::function<void(bool)> done; std::wstring what = L""; };
 static std::vector<Live> g_live;
 static std::vector<Ask> g_ask;
 static Camera g_camera; static GameSound g_sound;
@@ -652,7 +881,6 @@ static bool g_mic_live;              // Windows says our WebView2 is recording
 static std::wstring g_shown_live;
 static ULONGLONG g_last_pic;
 static size_t g_last_hash;           // last page picture (0 = send a fresh one)
-static int g_bar_done;               // bar generation last captured (0 = send a fresh picture)
 
 static void reply(ICoreWebView2* v, ICoreWebView2Frame2* f, const std::wstring& json) {
     if (f) f->PostWebMessageAsJson(json.c_str()); else if (v) v->PostWebMessageAsJson(json.c_str());
@@ -777,7 +1005,7 @@ static void show_ask() {
     std::wstring kind = k.substr(0, sp), o = k.substr(sp + 1);
     if (o.rfind(L"https://", 0) == 0) o = o.substr(8);
     js(g_bar, L"ask(" + std::to_wstring(g_ask.front().id) + L"," + js_str(o) + L"," +
-       js_str(kind == L"phonecam" ? L"the gameplay picture" : kind == L"gameaudio" ? L"the game audio" : kind == L"microphone" ? L"your REAL microphone" : kind == L"phonescreen" ? L"your phone screen" : L"your REAL webcam") + L")");
+       js_str(!g_ask.front().what.empty() ? g_ask.front().what : L"use " + std::wstring(kind == L"phonecam" ? L"the gameplay picture" : kind == L"gameaudio" ? L"the game audio" : kind == L"microphone" ? L"your REAL microphone" : kind == L"phonescreen" ? L"your phone screen" : L"your REAL webcam")) + L")");
     bar_changed();
 }
 
@@ -792,19 +1020,19 @@ static void mic_state(const std::wstring& origin, bool allow, std::function<void
 static void devices_changed() { for (Tab* x : g_tabs) reply(x->v, nullptr, L"{\"gta\":\"c\"}"); }
 
 // Remembered answer, or a question in the address bar. Nothing is granted until the user says so.
-static void ask(const wchar_t* kind, const std::wstring& origin, Tab* t, ICoreWebView2Frame2* f, std::function<void(bool)> done) {
+static void ask(const wchar_t* kind, const std::wstring& origin, Tab* t, ICoreWebView2Frame2* f, std::function<void(bool)> done, const std::wstring& what = L"") {
     static int ids;
     if (origin.empty() || g_ask.size() > 20) { done(false); return; }
     std::wstring key = std::wstring(kind) + L" " + origin;
     if (int i = find_entry(g_perm, key); i >= 0) { done(g_perm[i].t == L"allow"); return; }
-    g_ask.push_back({++ids, key, t, f, std::move(done)});
+    g_ask.push_back({++ids, key, t, f, std::move(done), what});
     show_ask();
 }
 
 static void answer(int id, bool yes) {
     if (g_ask.empty() || g_ask.front().id != id) return;
     std::wstring key = g_ask.front().key;
-    if (key.rfind(L"phonescreen ", 0) != 0) {  // sharing the screen is asked every time, like in any browser
+    if (key.rfind(L"phonescreen ", 0) != 0 && key.rfind(L"download ", 0) != 0) {  // these two are asked every time
         g_perm.insert(g_perm.begin(), {key, yes ? L"allow" : L"block"});
         save_list(L"permissions.tsv", g_perm);
     }
@@ -820,7 +1048,8 @@ static void drop(size_t i) { g_live[i].b->Close(); g_live[i].b->Release(); g_liv
 
 // A document went away (f = null: the whole tab with its frames): stop its streams, forget its questions.
 static void page_gone(Tab* t, ICoreWebView2Frame2* f, bool update = true) {
-    if (!f) t->mic = t->webcam = false;
+    if (!f || t->field == f) t->field = nullptr;
+    if (!f) { t->mic = t->webcam = t->quiet = false; t->dialogs = 0; if (g_dialog.t == t) dialog_answer(false, L""); }
     for (size_t i = g_live.size(); i-- > 0;) if (g_live[i].t == t && (!f || g_live[i].f == f)) drop(i);
     std::vector<Ask> gone, rest;
     for (auto& a : g_ask) (a.t == t && (!f || a.f == f) ? gone : rest).push_back(std::move(a));
@@ -859,7 +1088,7 @@ static bool start_live(Tab* t, ICoreWebView2Frame2* f, const std::wstring& origi
         g_live.push_back(l);
     }
     g_live[i].*what = true;
-    if (what == &Live::screen) { g_last_hash = 0; g_bar_done = 0; }  // a still page has no new picture by itself: send both once
+    if (what == &Live::screen) { g_last_hash = 0; g_barpic.done = 0; }  // a still page has no new picture by itself: send both once
     sources();
     return true;
 }
@@ -870,7 +1099,11 @@ static void on_page_msg(Tab* t, ICoreWebView2Frame2* f, const std::wstring& uri,
     size_t e = m.find(L'\t', 4);
     if (e == std::wstring::npos) return;
     std::wstring verb = m.substr(4, e - 4), id = std::to_wstring(_wtoi(m.c_str() + e + 1)), origin = origin_of(uri);
-    if (verb == L"q") {
+    if (verb == L"field") {  // a text field in a frame got (its end + 1) or lost (0) the focus
+        int end = _wtoi(id.c_str());
+        if (f && end > 0) { t->field = f; t->field_end = end - 1; } else if (t->field == f) t->field = nullptr;
+        if (g_focus == t->v && (g_kb_open || GetTickCount64() < g_kb_may)) g_arrows_check = GetTickCount64() + 1;
+    } else if (verb == L"q") {
         std::wstring aud = setting(L"aud", L"site");
         if (aud.rfind(L"mic:", 0) == 0 && !allowed(L"microphone", origin)) aud = L"mic:";  // device name only for sites that may use it
         reply(t->v, f, L"{\"gta\":\"r\",\"id\":" + id + L",\"cam\":" + json_q(setting(L"cam", L"phone")) + L",\"scr\":" + json_q(setting(L"scr", L"game")) + L",\"aud\":" + json_q(aud) +
@@ -926,16 +1159,30 @@ static void media_events(Tab* t) {
     t->v->add_ProcessFailed(new Cb<ICoreWebView2ProcessFailedEventHandler, ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs*>(
         [t](ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs* a) -> HRESULT {
             COREWEBVIEW2_PROCESS_FAILED_KIND k;
-            if (SUCCEEDED(a->get_ProcessFailedKind(&k)) && (k == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED || k == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED)) page_gone(t, nullptr);
+            if (SUCCEEDED(a->get_ProcessFailedKind(&k)) && (k == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED || k == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED)) page_gone(t, nullptr); else return S_OK;
+            const ULONGLONG now = GetTickCount64();
+            if (k == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED) {  // every tab gets this
+                if (g_again) return S_OK;
+                logs("browser: WebView2 crashed");
+                if (!g_died || now - g_died > 30000) { g_again = true; PostQuitMessage(0); }  // not again and again
+                g_died = now;
+            } else {
+                logs("browser: page crashed");
+                if (!t->crashed || now - t->crashed > 30000) t->v->Reload();  // crashes again at once: left alone, F5 tries again
+                t->crashed = now;
+            }
             return S_OK; }), &tok);
-    // Real microphone / webcam. Other permissions keep WebView2's own handling.
+    t->v->add_ScriptDialogOpening(new Cb<ICoreWebView2ScriptDialogOpeningEventHandler, ICoreWebView2*, ICoreWebView2ScriptDialogOpeningEventArgs*>(
+        [t](ICoreWebView2*, ICoreWebView2ScriptDialogOpeningEventArgs* a) -> HRESULT { page_dialog(t, a); return S_OK; }), &tok);
+    // Real microphone / webcam. Location, notifications, clipboard...: "no", because nobody would see WebView2's question.
     t->v->add_PermissionRequested(new Cb<ICoreWebView2PermissionRequestedEventHandler, ICoreWebView2*, ICoreWebView2PermissionRequestedEventArgs*>(
         [t](ICoreWebView2*, ICoreWebView2PermissionRequestedEventArgs* a) -> HRESULT {
             COREWEBVIEW2_PERMISSION_KIND k; LPWSTR u = nullptr; ICoreWebView2Deferral* d = nullptr;
-            if (FAILED(a->get_PermissionKind(&k)) || (k != COREWEBVIEW2_PERMISSION_KIND_MICROPHONE && k != COREWEBVIEW2_PERMISSION_KIND_CAMERA)) return S_OK;
+            if (FAILED(a->get_PermissionKind(&k)) || k == COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY || k == COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS) return S_OK;  // no question for these
             a->put_State(COREWEBVIEW2_PERMISSION_STATE_DENY);
             winrt::com_ptr<ICoreWebView2PermissionRequestedEventArgs3> a3;  // our list decides every time
             if (SUCCEEDED(a->QueryInterface(IID_PPV_ARGS(a3.put())))) a3->put_SavesInProfile(FALSE);
+            if (k != COREWEBVIEW2_PERMISSION_KIND_MICROPHONE && k != COREWEBVIEW2_PERMISSION_KIND_CAMERA) return S_OK;
             if (FAILED(a->GetDeferral(&d)) || !d) return S_OK;
             a->AddRef(); a->get_Uri(&u);
             bool mic = k == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE;
@@ -951,26 +1198,131 @@ static void media_events(Tab* t) {
     if (SUCCEEDED(t->v->QueryInterface(IID_PPV_ARGS(v27.put()))))
         v27->add_ScreenCaptureStarting(new Cb<ICoreWebView2ScreenCaptureStartingEventHandler, ICoreWebView2*, ICoreWebView2ScreenCaptureStartingEventArgs*>(
             [](ICoreWebView2*, ICoreWebView2ScreenCaptureStartingEventArgs* a) -> HRESULT { a->put_Cancel(TRUE); a->put_Handled(TRUE); return S_OK; }), &tok);
-    if (SUCCEEDED(t->v->QueryInterface(IID_PPV_ARGS(v4.put()))))
+    if (SUCCEEDED(t->v->QueryInterface(IID_PPV_ARGS(v4.put())))) {
+        v4->add_DownloadStarting(new Cb<ICoreWebView2DownloadStartingEventHandler, ICoreWebView2*, ICoreWebView2DownloadStartingEventArgs*>(
+            [t](ICoreWebView2*, ICoreWebView2DownloadStartingEventArgs* a) -> HRESULT {  // no file reaches the PC without a yes
+                a->put_Handled(TRUE); a->put_Cancel(TRUE);
+                ICoreWebView2Deferral* d = nullptr; LPWSTR p = nullptr;
+                std::wstring from = origin_of(source(t->v)), file;
+                winrt::com_ptr<ICoreWebView2DownloadOperation> op;
+                if (from.empty() && SUCCEEDED(a->get_DownloadOperation(op.put())) && SUCCEEDED(op->get_Uri(&p))) from = origin_of(take(p));  // a link that opened a new tab
+                p = nullptr;
+                if (SUCCEEDED(a->get_ResultFilePath(&p))) file = take(p);
+                file = file.substr(file.find_last_of(L'\\') + 1);
+                if (file.size() > 40) file = file.substr(0, 25) + L"..." + file.substr(file.size() - 12);  // the end tells what it is
+                if (from.empty()) logs("browser: download refused, the site is not https");
+                if (from.empty() || FAILED(a->GetDeferral(&d)) || !d) return S_OK;
+                a->AddRef();
+                ask(L"download", from, t, nullptr, [=](bool yes) {
+                    if (yes) a->put_Cancel(FALSE);
+                    d->Complete(); d->Release(); a->Release();
+                }, L"save " + file + L" in your PC's Downloads folder");
+                return S_OK;
+            }), &tok);
         v4->add_FrameCreated(new Cb<ICoreWebView2FrameCreatedEventHandler, ICoreWebView2*, ICoreWebView2FrameCreatedEventArgs*>(
             [t](ICoreWebView2*, ICoreWebView2FrameCreatedEventArgs* a) -> HRESULT {
                 winrt::com_ptr<ICoreWebView2Frame> f; if (SUCCEEDED(a->get_Frame(f.put())) && f) watch_frame(t, f.get()); return S_OK; }), &tok);
+    }
+}
+
+// Ad blocker = uBlock Origin Lite, the unchanged browser extension, in scripts\browser\ublock.
+static ICoreWebView2BrowserExtension* g_ubo;
+static bool ads_off() { return setting(L"ads", L"block") != L"block"; }
+static ICoreWebView2Controller* g_uboc; static ICoreWebView2* g_ubov;  // for a moment only: a page of the extension itself, the way to its settings
+static std::function<void()> g_ubo_then; static bool g_ubo_done; static ULONGLONG g_ubo_at;  // it answered, or 8 s are over: the message loop closes that page (not possible inside its own event) and goes on
+static void release(ICoreWebView2Controller*& c, ICoreWebView2*& v) {
+    if (c) { c->Close(); c->Release(); c = nullptr; }
+    if (v) { v->Release(); v = nullptr; }
+}
+static void create_ui(const wchar_t* html_or_null, RECT r, ICoreWebView2Controller** oc, ICoreWebView2** ov, std::function<void()> then);
+// Its own messages, as its settings page sends them; it keeps the answers in its storage. Level 3 = "complete": also hides ad boxes by
+// general rules. The first answer comes when its filters are in place, which it registers anew at every start: pages must wait for that.
+static const wchar_t* UBO_JS = LR"js((async()=>{const S=(what,o)=>chrome.runtime.sendMessage({what,...o}),want=['adguard-mobile','deu-0','annoyances-cookies','annoyances-overlays','annoyances-others','annoyances-notifications'];
+const set=async()=>{const have=await S('getEnabledRulesets');if(want.some(x=>!have.includes(x)))await S('applyRulesets',{enabledRulesets:[...new Set([...have,...want])]});await S('setDefaultFilteringMode',{level:3});return 'ready'};
+return Promise.race([set(),new Promise(r=>setTimeout(r,6000,'slow'))])})())js";
+static void ubo_setup(std::function<void()> then) {  // `then` runs when the filters work
+    LPWSTR id = nullptr;
+    if (g_ubo_then || g_uboc || !g_ubo || FAILED(g_ubo->get_Id(&id)) || !id) { then(); return; }
+    std::wstring url = L"chrome-extension://" + std::wstring(id) + L"/web_accessible_resources/noop.html"; CoTaskMemFree(id);
+    g_ubo_then = then; g_ubo_done = false; g_ubo_at = GetTickCount64();
+    create_ui(nullptr, RECT{0, 0, 10, 10}, &g_uboc, &g_ubov, [url] {
+        EventRegistrationToken tok;
+        g_ubov->add_NavigationCompleted(new Cb<ICoreWebView2NavigationCompletedEventHandler, ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs*>(
+            [](ICoreWebView2* v, ICoreWebView2NavigationCompletedEventArgs*) -> HRESULT {
+                v->CallDevToolsProtocolMethod(L"Runtime.evaluate", (L"{\"awaitPromise\":true,\"returnByValue\":true,\"expression\":" + json_q(UBO_JS) + L"}").c_str(),
+                    new Cb<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler, HRESULT, LPCWSTR>([](HRESULT hr, LPCWSTR j) -> HRESULT {
+                        if (!g_uboc) return S_OK;  // the session is over
+                        logs(SUCCEEDED(hr) && j && wcsstr(j, L"\"ready\"") ? "browser: ad filters ready" : "browser: ad filter settings failed");
+                        g_ubo_done = true; return S_OK;
+                    }));
+                return S_OK;
+            }), &tok);
+        g_ubov->Navigate(url.c_str());
+    });
+}
+static void ubo_switch(std::function<void()> then) {
+    if (!g_ubo) { then(); return; }
+    g_ubo->Enable(!ads_off(), new Cb<ICoreWebView2BrowserExtensionEnableCompletedHandler, HRESULT>([then](HRESULT hr) -> HRESULT {
+        if (FAILED(hr)) logs("browser: ad blocker switch failed");
+        if (g_ubo && !ads_off()) ubo_setup(then); else then();
+        return S_OK; }));
+}
+static void load_ubo(std::function<void()> then) {  // `then` always runs: a browser without it is better than none
+    winrt::com_ptr<ICoreWebView2_13> v; winrt::com_ptr<ICoreWebView2Profile> p; winrt::com_ptr<ICoreWebView2Profile7> p7;
+    std::wstring dir = g_root + L"scripts\\browser\\ublock";
+    if (GetFileAttributesW((dir + L"\\manifest.json").c_str()) == INVALID_FILE_ATTRIBUTES || FAILED(g_bar->QueryInterface(IID_PPV_ARGS(v.put()))) || FAILED(v->get_Profile(p.put())) ||
+        FAILED(p->QueryInterface(IID_PPV_ARGS(p7.put()))) ||
+        FAILED(p7->AddBrowserExtension(dir.c_str(), new Cb<ICoreWebView2ProfileAddBrowserExtensionCompletedHandler, HRESULT, ICoreWebView2BrowserExtension*>(
+            [then](HRESULT hr, ICoreWebView2BrowserExtension* e) -> HRESULT {
+                if (SUCCEEDED(hr) && e) { g_ubo = e; e->AddRef(); logs("browser: uBlock Origin Lite loaded"); }
+                else logs("browser: uBlock Origin Lite failed, short ad list instead");
+                ubo_switch(then); return S_OK;
+            })))) { logs("browser: no uBlock Origin Lite, short ad list instead"); then(); }
+}
+
+// Without it: the biggest ad and tracking servers, blocked by Chromium itself.
+static void ads(Tab* t) {
+    if (g_ubo) return;
+    std::wstring l;
+    if (!ads_off()) for (const wchar_t* h : {L"doubleclick.net", L"googlesyndication.com", L"googleadservices.com", L"google-analytics.com", L"adnxs.com", L"amazon-adsystem.com",
+            L"adsrvr.org", L"criteo.com", L"criteo.net", L"taboola.com", L"outbrain.com", L"pubmatic.com", L"rubiconproject.com", L"openx.net", L"casalemedia.com", L"smartadserver.com", L"scorecardresearch.com",
+            L"moatads.com", L"adform.net", L"popads.net", L"propellerads.com", L"exoclick.com", L"mgid.com", L"revcontent.com", L"teads.tv", L"sharethrough.com", L"3lift.com", L"yieldmo.com", L"bidswitch.net", L"media.net"})
+        for (const wchar_t* pre : {L"://", L"."}) l += (l.empty() ? L"\"*" : L",\"*") + std::wstring(pre) + h + L"/*\"";
+    for (auto& [m, p] : {std::pair<const wchar_t*, std::wstring>{L"Network.enable", L"{\"maxTotalBufferSize\":0,\"maxResourceBufferSize\":0}"}, {L"Network.setBlockedURLs", L"{\"urls\":[" + l + L"]}"}})
+        t->v->CallDevToolsProtocolMethod(m, p.c_str(), new Cb<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler, HRESULT, LPCWSTR>([](HRESULT hr, LPCWSTR) -> HRESULT { if (FAILED(hr)) logs("browser: ad blocking failed"); return S_OK; }));
+}
+
+// Websites: a phone's screen, upright or sideways, not the PC's monitor. "Desktop site" keeps the monitor.
+// Never with mobile:true, that resets the zoom.
+static void tell_turn(Tab* t) {
+    wchar_t j[260];
+    swprintf(j, 260, L"{\"width\":0,\"height\":0,\"deviceScaleFactor\":0,\"mobile\":false,\"screenWidth\":%d,\"screenHeight\":%d,\"screenOrientation\":{\"type\":\"%s\",\"angle\":%d}}",
+             (int)(W / ZOOM), (int)(H / ZOOM), g_wide ? L"landscapePrimary" : L"portraitPrimary", g_wide ? 90 : 0);
+    t->v->CallDevToolsProtocolMethod(t->desktop ? L"Emulation.clearDeviceMetricsOverride" : L"Emulation.setDeviceMetricsOverride", t->desktop ? L"{}" : j,
+        new Cb<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler, HRESULT, LPCWSTR>([](HRESULT hr, LPCWSTR) -> HRESULT { if (FAILED(hr)) logs("browser: orientation failed"); return S_OK; }));
 }
 
 // Discord sends phones to its app, so it gets the desktop user agent and the whole width.
-static void user_agent(Tab* t, ICoreWebView2NavigationStartingEventArgs* a) {
+// A new user agent only counts from the next navigation on, so this one is started again.
+static bool user_agent(Tab* t, ICoreWebView2NavigationStartingEventArgs* a) {
     LPWSTR u = nullptr; a->get_Uri(&u);
-    std::wstring h = host_of(take(u));
-    bool desktop = h == L"discord.com" || (h.size() > 12 && h.compare(h.size() - 12, 12, L".discord.com") == 0);
-    if (desktop == t->desktop) return;
+    std::wstring url = take(u), h = host_of(url);
+    bool desktop = t->want_desktop || h == L"discord.com" || (h.size() > 12 && h.compare(h.size() - 12, 12, L".discord.com") == 0);
+    if (desktop == t->desktop) return false;
     t->desktop = desktop;
     winrt::com_ptr<ICoreWebView2Settings> s; winrt::com_ptr<ICoreWebView2Settings2> s2;
     if (SUCCEEDED(t->v->get_Settings(s.put())) && SUCCEEDED(s->QueryInterface(IID_PPV_ARGS(s2.put())))) s2->put_UserAgent(desktop ? g_ua.c_str() : UA);
     t->zoom = desktop ? 1.0 : ZOOM;
+    tell_turn(t);
     t->c->put_ZoomFactor(t->zoom);
+    if (h.empty()) return false;
+    a->put_Cancel(TRUE);
+    t->v->Navigate(url.c_str());
+    return true;
 }
 
 static int tab_index(ICoreWebView2* v);
+static void screen_key(const std::wstring& a);
 static void on_ui_msg(const std::wstring& m) {  // from the bar and the menu page only (never from websites)
     size_t tab = m.find(L'\t');
     std::wstring cmd = m.substr(0, tab), arg = tab == std::wstring::npos ? L"" : m.substr(tab + 1);
@@ -979,7 +1331,15 @@ static void on_ui_msg(const std::wstring& m) {  // from the bar and the menu pag
         if (t) t->v->Navigate(arg.c_str()); else create_tab(arg);
         set_menu(false);
     } else if (cmd == L"back") {
-        if (g_menu_open && g_sub) js(g_menu, L"page('hub')"); else if (g_menu_open) set_menu(false); else if (t) t->v->GoBack();
+        if (g_dialog.t) set_menu(false); else if (g_menu_open && g_sub) js(g_menu, L"page('hub')"); else if (g_menu_open && !g_picking) emit("browser_close", "{}"); else if (g_menu_open) set_menu(false);
+        else if (t) {  // no history (a tab opened by a page, or from last time): back to the page that opened it, else the menu
+            BOOL can = FALSE; t->v->get_CanGoBack(&can);
+            if (can) t->v->GoBack(); else if (tab_index(t->opener) >= 0) t->bye = true; else set_menu(true);
+        }
+    } else if (cmd == L"dlg" && !arg.empty()) {  // "1<text>" OK, "0" Cancel, "q" Cancel and no more of them
+        if (arg[0] == L'q' && g_dialog.t) g_dialog.t->quiet = true;
+        if (arg[0] == L'1') dialog_answer(true, arg.substr(1));
+        set_menu(false);
     } else if (cmd == L"unbm") {
         int i = find_entry(g_bm, arg);
         if (i < 0) return;
@@ -989,8 +1349,11 @@ static void on_ui_msg(const std::wstring& m) {  // from the bar and the menu pag
     } else if (cmd == L"clearhist") {
         g_hist.clear();
         save_list(L"history.tsv", g_hist);
+    } else if (cmd == L"ver") {
+        g_news = _wtoi(arg.c_str()) > version_number();
     } else if (cmd == L"sub") {
-        g_sub = g_menu_open && !arg.empty();
+        g_sub = g_menu_open && !arg.empty(); g_sub_name = arg;
+        bar_update();
     } else if (cmd == L"menu") {
         set_menu(!g_menu_open);
     } else if (cmd == L"star" && t) {
@@ -1007,13 +1370,41 @@ static void on_ui_msg(const std::wstring& m) {  // from the bar and the menu pag
     } else if (cmd == L"close") {
         int i = _wtoi(arg.c_str());
         if (i < 0 || i >= (int)g_tabs.size()) return;
+        if (std::wstring u = address(g_tabs[i]); !host_of(u).empty()) { g_closed.push_back({u, name(g_tabs[i])}); if (g_closed.size() > 20) g_closed.erase(g_closed.begin()); }
         page_gone(g_tabs[i], nullptr);
         bool typing_here = g_focus == g_tabs[i]->v;
         g_tabs[i]->c->Close(); g_tabs[i]->c->Release(); g_tabs[i]->v->Release(); delete g_tabs[i];
         g_tabs.erase(g_tabs.begin() + i);
         if (g_active >= i && g_active > 0) g_active--;
         if (typing_here) set_focus(shown());  // Ctrl+W
-        if (g_tabs.empty()) create_tab(L""); else { menu_render(); show_views(); bar_update(); }
+        if (g_tabs.empty()) create_tab(L""); else if (g_menu_open) { menu_render(g_sub); show_views(); bar_update(); } else set_menu(true);
+    } else if (cmd == L"rows") {
+        g_kb_rows = w_to_utf8(arg);
+        if (g_kb_open) kb_emit();
+    } else if (cmd == L"k") {
+        screen_key(arg);
+    } else if (cmd == L"reopen") {
+        if (g_closed.empty() || (int)g_tabs.size() >= MAX_TABS) return;
+        std::wstring u = g_closed.back().u; g_closed.pop_back();
+        create_tab(u);
+    } else if (cmd == L"desk" && t) {
+        t->want_desktop = !t->want_desktop;
+        std::wstring u = address(t);
+        if (!u.empty()) t->v->Navigate(u.c_str());  // a new navigation, so user_agent() sees it; behind the hub, which stays
+    } else if (cmd == L"turn") {
+        turn();
+    } else if (cmd == L"still" || cmd == L"look") {
+        int i = find_entry(g_media, cmd); const wchar_t* now = setting(cmd.c_str(), cmd == L"look" ? L"on" : L"off") == L"on" ? L"off" : L"on";
+        if (i < 0) g_media.push_back({cmd, now}); else g_media[i].t = now;
+        save_list(L"media.tsv", g_media);
+        send_still();
+    } else if (cmd == L"ads") {
+        int i = find_entry(g_media, L"ads"); const wchar_t* now = setting(L"ads", L"block") == L"block" ? L"show" : L"block";
+        if (i < 0) g_media.push_back({L"ads", now}); else g_media[i].t = now;
+        save_list(L"media.tsv", g_media);
+        for (Tab* x : g_tabs) ads(x);
+        ubo_switch([] { if (Tab* t = active_tab(); t && t->later.empty()) t->v->Reload(); });  // not before the switch works
+        menu_render();
     } else if (cmd == L"new") {
         create_tab(L"");
     } else if (cmd == L"cam" || cmd == L"aud" || cmd == L"scr") {
@@ -1073,13 +1464,14 @@ static bool keep_call(Tab* t, ICoreWebView2NavigationStartingEventArgs* a) {
     return true;
 }
 
-static void create_tab(const std::wstring& url) {
+// old: a tab from last time; it stays asleep in the background (see wake) and `then` runs.
+static void create_tab(const std::wstring& url, const Entry* old, std::function<void()> then, ICoreWebView2* opener) {
     if (!g_env) return;
     if ((int)g_tabs.size() >= MAX_TABS) { if (Tab* t = active_tab(); t && !url.empty()) t->v->Navigate(url.c_str()); return; }
     g_env->CreateCoreWebView2Controller(g_win, new Cb<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler, HRESULT, ICoreWebView2Controller*>(
-        [url](HRESULT hr, ICoreWebView2Controller* c) -> HRESULT {
-            if (FAILED(hr) || !c) { logs("browser: tab creation failed"); return S_OK; }
-            Tab* t = new Tab; t->c = c; c->AddRef(); c->get_CoreWebView2(&t->v);
+        [url, then, opener, from = old ? *old : Entry{}](HRESULT hr, ICoreWebView2Controller* c) -> HRESULT {
+            if (FAILED(hr) || !c) { logs("browser: tab creation failed"); if (then) then(); return S_OK; }
+            Tab* t = new Tab; t->opener = opener; t->c = c; c->AddRef(); c->get_CoreWebView2(&t->v);
             setup_view(c, t->v, RECT{0, BAR, W, H}, ZOOM, true);
             EventRegistrationToken tok;
             auto refresh = [](ICoreWebView2* v) { if (tab_index(v) == g_active) bar_update(); };
@@ -1088,16 +1480,27 @@ static void create_tab(const std::wstring& url) {
             t->v->add_DocumentTitleChanged(new Cb<ICoreWebView2DocumentTitleChangedEventHandler, ICoreWebView2*, IUnknown*>(
                 [refresh](ICoreWebView2* v, IUnknown*) -> HRESULT { add_history(source(v), title(v)); refresh(v); return S_OK; }), &tok);
             t->v->add_NavigationStarting(new Cb<ICoreWebView2NavigationStartingEventHandler, ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs*>(
-                [t, refresh](ICoreWebView2* v, ICoreWebView2NavigationStartingEventArgs* a) -> HRESULT { if (keep_call(t, a)) return S_OK; user_agent(t, a); t->loading = true; if (v == g_focus) end_typing(); refresh(v); return S_OK; }), &tok);
+                [t, refresh](ICoreWebView2* v, ICoreWebView2NavigationStartingEventArgs* a) -> HRESULT { if (keep_call(t, a)) return S_OK; if (user_agent(t, a)) return S_OK; t->loading = true; if (v == g_focus) {  // the new page may focus a field because of the same click
+                    ULONGLONG may = g_kb_may; end_typing(); kb_show(false, 0);
+                    if (GetTickCount64() < may) { g_kb_may = may; g_arrows_check = GetTickCount64() + 300; }
+                } refresh(v); return S_OK; }), &tok);
             t->v->add_NavigationCompleted(new Cb<ICoreWebView2NavigationCompletedEventHandler, ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs*>(
                 [t, refresh](ICoreWebView2* v, ICoreWebView2NavigationCompletedEventArgs*) -> HRESULT { t->loading = false; refresh(v); return S_OK; }), &tok);
             t->v->add_NewWindowRequested(new Cb<ICoreWebView2NewWindowRequestedEventHandler, ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs*>(
-                [](ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs* a) -> HRESULT {  // target=_blank -> new tab
+                [](ICoreWebView2* v, ICoreWebView2NewWindowRequestedEventArgs* a) -> HRESULT {  // target=_blank -> new tab
                     LPWSTR u = nullptr; a->put_Handled(TRUE);
-                    if (SUCCEEDED(a->get_Uri(&u)) && u) { create_tab(u); CoTaskMemFree(u); }
+                    BOOL clicked = TRUE; a->get_IsUserInitiated(&clicked);
+                    if (!clicked && !ads_off()) return S_OK;  // a popup nobody asked for; WebView2 has no blocker of its own
+                    if (SUCCEEDED(a->get_Uri(&u)) && u) { create_tab(u, nullptr, nullptr, v); CoTaskMemFree(u); }
                     return S_OK;
                 }), &tok);
+            t->v->add_WindowCloseRequested(new Cb<ICoreWebView2WindowCloseRequestedEventHandler, ICoreWebView2*, IUnknown*>(
+                [t](ICoreWebView2*, IUnknown*) -> HRESULT { t->bye = true; return S_OK; }), &tok);  // uBlock closes ad popups this way
+            t->v->add_ContainsFullScreenElementChanged(new Cb<ICoreWebView2ContainsFullScreenElementChangedEventHandler, ICoreWebView2*, IUnknown*>(
+                [t](ICoreWebView2* v, IUnknown*) -> HRESULT { BOOL b = FALSE; v->get_ContainsFullScreenElement(&b); t->full = b; kb_show(false, 0); show_views(); return S_OK; }), &tok);
             media_events(t);
+            ads(t);
+            tell_turn(t);
             // File inputs open the camera roll. ponytail: not in iframes from other sites, those still get the Windows dialog
             winrt::com_ptr<ICoreWebView2DevToolsProtocolEventReceiver> files;
             if (SUCCEEDED(t->v->GetDevToolsProtocolEventReceiver(L"Page.fileChooserOpened", files.put())))
@@ -1113,6 +1516,7 @@ static void create_tab(const std::wstring& url) {
             for (auto [m, p] : {std::pair{L"Page.enable", L"{}"}, {L"Page.setInterceptFileChooserDialog", L"{\"enabled\":true}"}})
                 t->v->CallDevToolsProtocolMethod(m, p, new Cb<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler, HRESULT, LPCWSTR>([](HRESULT, LPCWSTR) -> HRESULT { return S_OK; }));
             g_tabs.push_back(t);
+            if (then) { t->later = from.u; t->later_title = from.t; then(); return S_OK; }
             g_active = (int)g_tabs.size() - 1;
             t->v->Navigate(url.empty() ? L"https://www.google.com/" : url.c_str());
             set_menu(false);
@@ -1120,11 +1524,48 @@ static void create_tab(const std::wstring& url) {
         }));
 }
 
+static void close_byes() {  // tabs that closed themselves; back to the page that opened them, not to the menu
+    for (int i = 0; i < (int)g_tabs.size(); i++) if (g_tabs[i]->bye) {
+        ICoreWebView2* back = i == g_active ? g_tabs[i]->opener : g_tabs[g_active]->v; bool menu = g_menu_open;
+        on_ui_msg(L"close\t" + std::to_wstring(i));
+        if (int n = tab_index(back); n >= 0) g_active = n;
+        if (!g_tabs.empty() && !menu) set_menu(false);
+        return;
+    }
+}
+
+// tabs.tsv = the open tabs, the first line is "tab <index of the shown one>".
+static void restore_tabs(std::shared_ptr<std::vector<Entry>> old, size_t i) {
+    if (i < old->size() && i <= MAX_TABS) { create_tab(L"", &(*old)[i], [old, i] { restore_tabs(old, i + 1); }); return; }
+    g_restored = true;
+    if (g_tabs.empty()) { create_tab(L""); return; }
+    g_active = min(max(_wtoi((*old)[0].t.c_str()), 0), (int)g_tabs.size() - 1);
+    set_menu(false);
+}
+static void save_tabs() {  // once a second, so a crash of the game loses nothing
+    static std::vector<Entry> was;
+    if (!g_restored) return;
+    std::vector<Entry> now{{L"tab", L"0"}};
+    for (int i = 0; i < (int)g_tabs.size(); i++) {
+        std::wstring u = address(g_tabs[i]);
+        if (host_of(u).empty()) continue;
+        if (i == g_active) now[0].t = std::to_wstring(now.size() - 1);
+        now.push_back({u, name(g_tabs[i])});
+    }
+    if (std::equal(now.begin(), now.end(), was.begin(), was.end(), [](const Entry& a, const Entry& b) { return a.u == b.u && a.t == b.t; })) return;
+    save_list(L"tabs.tsv", now);
+    was = now;
+}
+
 static void create_ui(const wchar_t* html_or_null, RECT r, ICoreWebView2Controller** oc, ICoreWebView2** ov, std::function<void()> then) {
     std::wstring html = html_or_null ? repl(html_or_null, L"%GO%", GO_JS) : L"";
     g_env->CreateCoreWebView2Controller(g_win, new Cb<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler, HRESULT, ICoreWebView2Controller*>(
         [=](HRESULT hr, ICoreWebView2Controller* c) -> HRESULT {
-            if (FAILED(hr) || !c) { logs("browser: ui view failed"); return S_OK; }
+            // Hot reload over a version without extensions: its engine is still shutting down, and two kinds cannot share a folder.
+            static int tries = 0;
+            if (hr == HRESULT_FROM_WIN32(ERROR_INVALID_STATE) && tries++ < 5) { g_rest = 2500; g_again = true; PostQuitMessage(0); return S_OK; }
+            if (FAILED(hr) || !c) { char m[60]; sprintf_s(m, "browser: ui view failed %08lX", hr); logs(m); return S_OK; }
+            tries = 0;
             *oc = c; c->AddRef(); c->get_CoreWebView2(ov);
             setup_view(c, *ov, r, ZOOM, false);
             listen_ui(*ov);
@@ -1137,7 +1578,15 @@ static void create_ui(const wchar_t* html_or_null, RECT r, ICoreWebView2Controll
 //////////////////////////////////////////////////////////// frames
 
 static std::wstring pic_path(const wchar_t* kind, long long n, const wchar_t* ext) {
-    return g_root + L"scripts\\browser\\" + kind + L"_" + std::to_wstring(n) + ext;
+    return g_root + L"scripts\\browser\\" + kind + (g_wide ? L"_w" : L"_") + (g_full ? L"f" : L"") + std::to_wstring(n) + ext;
+}
+
+// Right after a turn a view can still answer with a picture of its old shape.
+static bool right_shape(std::string_view j, int h) {
+    auto u = [&](size_t i) { return (BYTE)j[i] << 8 | (BYTE)j[i + 1]; };
+    for (size_t i = 2; i + 9 < j.size() && (BYTE)j[i] == 0xFF; i += 2 + u(i + 2))
+        if (BYTE m = j[i + 1]; m >= 0xC0 && m <= 0xC2) return u(i + 7) == W && u(i + 5) == h;
+    return false;
 }
 
 // Capture a view as JPEG into memory; done(bytes) on success.
@@ -1173,7 +1622,7 @@ static bool write_pic(const wchar_t* kind, long long n, std::string_view bytes) 
 // A capture never finishes if its page hangs or its tab closes, so it only counts as running for CAP_WAIT ms.
 // The start time (0 = none) also tells a late answer from the current capture.
 static const ULONGLONG CAP_WAIT = 2000;
-static ULONGLONG g_cap_page, g_cap_bar;
+static ULONGLONG g_cap_page;
 static bool cap_running(ULONGLONG& started, const char* what) {
     if (!started) return false;
     if (GetTickCount64() - started < CAP_WAIT) return true;
@@ -1192,6 +1641,7 @@ static void capture_page() {
     long long n = g_next;
     capture(v, [n, v, id](std::string_view b) {
         if (g_cap_page != id) return;
+        if (!right_shape(b, PH)) { g_cap_page = 0; return; }
         size_t h = std::hash<std::string_view>{}(b);
         if (h != g_last_hash || v != g_last_view) {
             if (write_pic(L"frame", n, b) && n == g_next) { g_next++; g_last_hash = h; g_last_view = v; send_screen(false, b); }
@@ -1200,22 +1650,41 @@ static void capture_page() {
     }, [id] { if (g_cap_page == id) g_cap_page = 0; });
 }
 
-static size_t g_bar_hash;
-static long long g_bar_written = -1;
-static void capture_bar() {
-    if (!g_bar || g_bwant < 0 || cap_running(g_cap_bar, "browser: bar picture timed out")) return;
-    if (g_bwant != g_bar_written + 1) g_bar_done = 0;  // Luau wants a new one (reopened / restarted)
-    if (g_bar_done == g_bar_gen && GetTickCount64() > g_bar_until) return;
-    if (!g_bar_done) g_bar_hash = 0;
-    const ULONGLONG id = g_cap_bar = GetTickCount64();
-    long long n = g_bwant; int gen = g_bar_gen;
-    capture(g_bar, [n, gen, id](std::string_view b) {
-        if (g_cap_bar != id) return;
+static void capture_strip(Strip& p, ICoreWebView2* v) {
+    if (!v || p.want < 0 || cap_running(p.cap, "browser: bar picture timed out")) return;
+    if (p.want != p.written + 1) p.done = 0;  // Luau wants a new one (reopened / restarted)
+    if (p.done == p.gen && GetTickCount64() > p.until) return;
+    if (!p.done) p.hash = 0;
+    const ULONGLONG id = p.cap = GetTickCount64();
+    long long n = p.want; int gen = p.gen;
+    capture(v, [n, gen, id, &p](std::string_view b) {
+        if (p.cap != id) return;
+        if (!right_shape(b, &p == &g_barpic ? BAR_H : KB)) { p.cap = 0; return; }
         size_t h = std::hash<std::string_view>{}(b);
-        if (h == g_bar_hash) g_bar_done = gen;
-        else if (write_pic(L"bar", n, b)) { g_bar_written = n; g_bar_done = gen; g_bar_hash = h; send_screen(true, b); }
-        g_cap_bar = 0;
-    }, [id] { if (g_cap_bar == id) g_cap_bar = 0; });
+        if (h == p.hash) p.done = gen;
+        else if (write_pic(p.kind, n, b)) { p.written = n; p.done = gen; p.hash = h; if (&p == &g_barpic && !g_full) send_screen(true, b); }
+        p.cap = 0;
+    }, [id, &p] { if (p.cap == id) p.cap = 0; });
+}
+
+static void fresh_pictures() {  // the shape has changed
+    g_cap_page = g_barpic.cap = g_kbpic.cap = 0;  // running captures have the old one
+    g_next = g_want;  // those written ahead have the old name, Luau would wait for this number for ever
+    g_last_hash = 0; g_barpic.done = g_kbpic.done = 0;
+    g_barpic.changed(); g_kbpic.changed();
+    send_turn();
+}
+
+static void turn() {
+    g_wide = !g_wide;
+    W = g_wide ? 1206 : 690; H = g_wide ? 690 : 1206; PH = H - BAR; KB = g_wide ? 300 : 420;
+    kb_show(false, 0);
+    SetWindowPos(g_win, nullptr, 0, 0, W, H + 50 + KB, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    if (g_barc) g_barc->put_Bounds(RECT{0, 0, W, BAR_H});
+    if (g_kbc) g_kbc->put_Bounds(RECT{0, H + 50, W, H + 50 + KB});
+    show_views();
+    for (Tab* t : g_tabs) tell_turn(t);
+    fresh_pictures();
 }
 
 //////////////////////////////////////////////////////////// real input (DevTools protocol: trusted, like a real mouse/keyboard)
@@ -1251,6 +1720,7 @@ static void insert_text(ICoreWebView2* v, const std::wstring& s) {
 // Runs yes() if a text field has focus in v, else no().
 static void if_editing(ICoreWebView2* v, std::function<void()> yes, std::function<void()> no) {
     if (!v) return;
+    if (Tab* t = active_tab(); t && v == t->v && t->field) { yes(); return; }
     v->ExecuteScript(L"window.__vb?__vb.ed():false", new Cb<ICoreWebView2ExecuteScriptCompletedHandler, HRESULT, LPCWSTR>(
         [yes, no](HRESULT hr, LPCWSTR r) -> HRESULT { if (SUCCEEDED(hr) && r && !wcscmp(r, L"true")) yes(); else no(); return S_OK; }));
 }
@@ -1269,7 +1739,7 @@ static ICoreWebView2* target(double x, double& y_css, double& x_css) {
     if (y_css < BAR) { x_css = x / ZOOM; y_css /= ZOOM; return g_bar; }
     Tab* t = active_tab();
     double z = g_menu_open || !t ? ZOOM : t->zoom;
-    x_css = x / z; y_css = (y_css - BAR) / z;
+    x_css = x / z; y_css = (y_css - BAR + g_kb_pan) / z;
     return shown();
 }
 
@@ -1301,7 +1771,18 @@ static void run(const std::string& cmd) {  // "<seq> <name> [a] [b]"
     g_last_seq = seq;
     std::string c = name;
     Tab* t = active_tab();
-    if (c == "click" || c == "enter" || c == "down" || c == "drag" || c == "up") {
+    if (g_kb_open && b >= H - KB && (c == "click" || c == "key")) {  // "key x y [1 = held]"
+        int held = 0; sscanf_s(cmd.c_str(), "%*lld %*s %*f %*f %d", &held);
+        js(g_kb, L"hit(" + std::to_wstring(a / ZOOM) + L"," + std::to_wstring((b - (H - KB)) / ZOOM) + L"," + std::to_wstring(held) + L")");
+        g_kbpic.changed();
+    }
+    else if (c == "key") {}
+    else if (c == "kb") {  // X
+        use_pad(true);
+        if (g_kb_open) kb_show(false, 0);
+        else if (ICoreWebView2* v = g_focus) { kb_show(true, 0); g_kb_manual = true; g_arrows_check = GetTickCount64() + 1; }
+    }
+    else if (c == "click" || c == "enter" || c == "down" || c == "drag" || c == "up") {
         double x, y = b;
         ICoreWebView2* v = target(a, y, x);
         auto click = [v, x, y] {
@@ -1310,8 +1791,9 @@ static void run(const std::string& cmd) {  // "<seq> <name> [a] [b]"
             mouse(v, L"mouseReleased", x, y, false);
             if (v == g_bar) bar_changed();
         };
-        if (c != "drag" && c != "up") { set_focus(v); g_arrows_check = GetTickCount64() + 150; }
-        use_pad(c != "enter");  // Enter is the keyboard, all others are A on the controller
+        if (c != "drag" && c != "up") { set_focus(v); g_arrows_check = GetTickCount64() + 150; g_kb_may = c == "click" ? GetTickCount64() + KB_WAIT : 0; g_kb_manual = false; }
+        if (c == "up") { g_arrows_check = GetTickCount64() + 150; g_kb_may = GetTickCount64() + KB_WAIT; }  // the stick moved during the tap
+        use_pad(c != "enter" && cmd.back() != 'm');  // Enter is the keyboard, "... m" the mouse, all others are A on the controller
         if (c == "click") click();
         else if (c == "enter") if_editing(v, [v] { key(v, L"Enter", 13, true); if (v == g_bar) bar_changed(); }, click);
         else if (c == "down") { mouse(v, L"mouseMoved", x, y, false); mouse(v, L"mousePressed", x, y, true); }
@@ -1321,7 +1803,7 @@ static void run(const std::string& cmd) {  // "<seq> <name> [a] [b]"
     else if (c == "scroll") {  // "scroll dy x y": real mouse wheel under the cursor
         double z = g_menu_open || !t ? ZOOM : t->zoom, x = 0, y = 0;
         if (sscanf_s(cmd.c_str(), "%*lld %*s %*f %lf %lf", &x, &y) != 2 || y < BAR) { x = W / 2; y = BAR + PH / 2; }
-        auto wheel = [v = shown(), x = x / z, y = (y - BAR) / z, d = a / z] { mouse(v, L"mouseWheel", x, y, false, d); };
+        auto wheel = [v = shown(), x = x / z, y = (y - BAR + g_kb_pan) / z, d = a / z] { mouse(v, L"mouseWheel", x, y, false, d); };
         if (g_menu_open || !t) wheel();
         else if (!is_shorts(t)) reel(t, 0, [wheel, v = shown()](int r) { if (!r && v == shown()) wheel(); });  // reels and Shorts move by "swipe"
     }
@@ -1331,28 +1813,34 @@ static void run(const std::string& cmd) {  // "<seq> <name> [a] [b]"
         if (is_shorts(t)) finger_swipe(t, d);
         else reel(t, d, [t, d](int r) { if (r == 2 && active_tab() == t) finger_swipe(t, d); });
     }
-    else if (c == "back") on_ui_msg(L"back");
+    else if (c == "back") { if (g_kb_open) kb_show(false, 0); else if (g_full) js(t->v, L"document.exitFullscreen()"); else on_ui_msg(L"back"); }
     else if (c == "reload") { if (t && !g_menu_open) t->v->Reload(); }
     else if (c == "home") set_menu(!g_menu_open);
+    else if (c == "turn") { if (g_wide != (a > 0)) turn(); }
     else if (c == "untype") { if (ICoreWebView2* v = g_focus) if_editing(v, [v] { key(v, L"Backspace", VK_BACK, false); }, [] {}); }  // the y of "hold Y"
     else if (c == "zoom") zoom_by((int)a);
 }
 
-static void read_ipc(const std::wstring& path, bool first) {
+static bool read_ipc(const std::wstring& path, bool first) {  // false: caught while it is being written, read it again
     HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return;
+    if (f == INVALID_HANDLE_VALUE) return false;
     std::string t(GetFileSize(f, nullptr), '\0'); DWORD got = 0;
     ReadFile(f, t.data(), (DWORD)t.size(), &got, nullptr); CloseHandle(f); t.resize(got);
+    size_t end = t.find_last_not_of(" \r\n\t");
+    if (end == t.npos || t[end] != '}' || std::count(t.begin(), t.end(), '{') != std::count(t.begin(), t.end(), '}')) return false;
     std::smatch m;
     bool was_on = g_on;
     g_on = std::regex_search(t, std::regex(R"("active"\s*:\s*true)"));
-    if (g_on && !was_on) { g_last_hash = 0; g_bar_done = 0; set_arrows(0, true); }  // reopened: Luau dropped its pictures, send fresh ones
+    if (was_on && !g_on && g_dialog.t) set_menu(false);  // a call in that page must go on
+    if (g_on && !was_on) { g_last_hash = 0; g_barpic.done = g_kbpic.done = 0; set_arrows(0, true); kb_show(false, 0, true); }  // reopened: Luau dropped its pictures, send fresh ones
+    if (g_on && !was_on) { wake(); send_still(); send_turn(); }
     bool cam = !first && std::regex_search(t, std::regex(R"("cam"\s*:\s*true)"));  // first: left over from last time
     if (cam != g_cellcam) { g_cellcam = cam; sources(); }
     if (std::regex_search(t, m, std::regex(R"("want"\s*:\s*(\d+))"))) g_want = std::stoll(m[1]);
-    if (std::regex_search(t, m, std::regex(R"("bwant"\s*:\s*(\d+))"))) g_bwant = std::stoll(m[1]);
+    if (std::regex_search(t, m, std::regex(R"("bwant"\s*:\s*(\d+))"))) g_barpic.want = std::stoll(m[1]);
+    if (std::regex_search(t, m, std::regex(R"("kwant"\s*:\s*(\d+))"))) g_kbpic.want = std::stoll(m[1]);
     if (std::regex_search(t, m, std::regex(R"("sid"\s*:\s*"([^"]*)\")"))) {
-        if (!first && m[1] != g_sid) { g_last_seq = -1; set_arrows(0, true); }  // script reloaded: its seq restarts at 1
+        if (!first && m[1] != g_sid) { g_last_seq = -1; set_arrows(0, true); send_still(); send_turn(); }  // script reloaded: its seq restarts at 1
         g_sid = m[1];
     }
     static const std::regex cmd(R"("(\d+ [a-z]+[^"]*)\")");
@@ -1362,6 +1850,7 @@ static void read_ipc(const std::wstring& path, bool first) {
         if (first) newest = max(newest, std::stoll(s)); else run(s);
     }
     if (first) g_last_seq = newest;  // commands already in the file at startup are stale
+    return true;
 }
 
 //////////////////////////////////////////////////////////// keyboard
@@ -1408,6 +1897,18 @@ static const wchar_t* key_name(int vk) {
     return nullptr;
 }
 
+static void screen_key(const std::wstring& a) {  // from the on-screen keyboard: "=<character>" or a name
+    ICoreWebView2* v = g_focus;
+    if (!v || !g_kb_open || a.empty()) return;
+    if (a[0] == L'=') insert_text(v, a.substr(1));
+    else {
+        if (a == L"enter") key(v, L"Enter", VK_RETURN, true);
+        else { int vk = a == L"del" ? VK_BACK : a == L"left" ? VK_LEFT : a == L"right" ? VK_RIGHT : 0; if (vk) key(v, key_name(vk), vk, false); }
+        if (v == g_bar) bar_changed();
+    }
+    g_arrows_check = GetTickCount64() + 50;
+}
+
 // One press or repeat of a typing key: `text`, or an editing key if that is empty.
 static void type_key(int vk, const std::wstring& text, bool repeat) {
     ICoreWebView2* v = g_focus;
@@ -1440,7 +1941,8 @@ static void poll_typing() {
         if (vk <= VK_F12) use_pad(false);  // higher codes include VK_GAMEPAD_*
         if (!text && !key_name(vk)) continue;
         if (ctrl) {
-            if (vk == 'C' || vk == 'X') copy_out(vk == 'X');
+            if (vk == 'T' && ks[VK_SHIFT]) on_ui_msg(L"reopen");
+            else if (vk == 'C' || vk == 'X') copy_out(vk == 'X');
             else if (vk == 'V') insert_text(g_focus, clip_get());
             else if (vk == 'A') to_focus(L"__vb.all()");
             else if (vk == 'T') create_tab(L"");
@@ -1471,8 +1973,22 @@ static void poll_typing() {
     if (g_arrows_check && t >= g_arrows_check && g_focus) {
         g_arrows_check = 0;
         ICoreWebView2* v = g_focus;
-        v->ExecuteScript(L"window.__vb?__vb.ca():0", new Cb<ICoreWebView2ExecuteScriptCompletedHandler, HRESULT, LPCWSTR>(
-            [v](HRESULT hr, LPCWSTR r) -> HRESULT { if (v == g_focus) set_arrows(SUCCEEDED(hr) && r ? _wtoi(r) : 0); return S_OK; }));
+        v->ExecuteScript(L"window.__vb?__vb.ca()+8*(__vb.kb()+1):0", new Cb<ICoreWebView2ExecuteScriptCompletedHandler, HRESULT, LPCWSTR>(
+            [v](HRESULT hr, LPCWSTR r) -> HRESULT { 
+                if (v != g_focus) return S_OK;
+                const int n = SUCCEEDED(hr) && r ? _wtoi(r) : 0;
+                int end = n / 8 - 1;  // see __vb.kb
+                if (Tab* t = active_tab(); end >= 100000) end = t && v == t->v && t->field ? end - 100000 + t->field_end : -1;
+                const ULONGLONG now = GetTickCount64();
+                set_arrows(n & 7);
+                if (end >= 0 ? g_kb_open || (g_pad && now < g_kb_may) : g_kb_manual) {
+                    Tab* t = active_tab();
+                    double z = v == g_menu || !t ? ZOOM : t->zoom;
+                    int over = v == g_bar || end < 0 ? 0 : (int)(end * z) + 30 - (PH - KB);  // px of the field under the keyboard
+                    bool manual = g_kb_manual; kb_show(true, max(0, min(over, KB))); g_kb_manual = manual;
+                } else if (g_kb_open) { if (++g_kb_miss > 2) kb_show(false, 0); else g_arrows_check = now + 120; }  // some sites swap the field for another one
+                else if (now < g_kb_may) g_arrows_check = now + 200;
+                return S_OK; }));
     }
 }
 
@@ -1494,27 +2010,22 @@ static FILETIME stamp(const std::wstring& path) {
     return d.ftLastWriteTime;
 }
 
-static void release(ICoreWebView2Controller*& c, ICoreWebView2*& v) {
-    if (c) { c->Close(); c->Release(); c = nullptr; }
-    if (v) { v->Release(); v = nullptr; }
-}
-
-static DWORD WINAPI ui_thread(void*) {
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+static void session() {  // from start to unload, or to a crash of WebView2
     HINSTANCE inst = GetModuleHandleW(nullptr);
     WNDCLASSW wc{}; wc.lpfnWndProc = DefWindowProcW; wc.hInstance = inst; wc.lpszClassName = L"vise_browser";
     RegisterClassW(&wc);
     // Off-screen but "visible" so Chromium keeps rendering; never activated, not in the taskbar.
-    g_win = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName, L"browser", WS_POPUP, -8000, -8000, W, H, nullptr, nullptr, inst, nullptr);
+    g_win = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName, L"browser", WS_POPUP, -8000, -8000, W, H + 50 + KB, nullptr, nullptr, inst, nullptr);
     ShowWindow(g_win, SW_SHOWNOACTIVATE);
 
     std::wstring dir = g_root + L"scripts\\browser\\";
     CreateDirectoryW(dir.c_str(), nullptr);
-    for (const wchar_t* pat : {L"frame_*", L"bar_*"}) {
+    for (const wchar_t* pat : {L"frame_*", L"bar_*", L"kb_*"}) {
         WIN32_FIND_DATAW fd; HANDLE fh = FindFirstFileW((dir + pat).c_str(), &fd);
         if (fh != INVALID_HANDLE_VALUE) { do DeleteFileW((dir + fd.cFileName).c_str()); while (FindNextFileW(fh, &fd)); FindClose(fh); }
     }
     CreateDirectoryW(g_data.c_str(), nullptr);
+    for (auto* l : {&g_bm, &g_hist, &g_media, &g_perm}) l->clear();
     load_list(L"bookmarks.tsv", g_bm);
     load_list(L"history.tsv", g_hist);
     load_list(L"media.tsv", g_media);
@@ -1526,17 +2037,25 @@ static DWORD WINAPI ui_thread(void*) {
     }
     load_list(L"permissions.tsv", g_perm);
 
-    HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(nullptr, g_data.c_str(), nullptr,
+    auto opt = Microsoft::WRL::Make<CoreWebView2EnvironmentOptions>();
+    opt->put_AreBrowserExtensionsEnabled(TRUE);
+    HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(nullptr, g_data.c_str(), opt.Get(),
         new Cb<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler, HRESULT, ICoreWebView2Environment*>(
             [](HRESULT hr, ICoreWebView2Environment* env) -> HRESULT {
                 if (FAILED(hr) || !env) { logs("browser: WebView2 runtime missing or failed"); return S_OK; }
                 g_env = env; env->AddRef();
-                create_ui(BAR_HTML, RECT{0, 0, W, BAR}, &g_barc, &g_bar, [] {
+                create_ui(BAR_HTML, RECT{0, 0, W, BAR_H}, &g_barc, &g_bar, [] {
                     g_barc->put_IsVisible(TRUE);
+                    // For all websites (see FULL_JS). From the bar, which stays: a tab takes the permission with it when it closes.
+                    g_bar->CallDevToolsProtocolMethod(L"Browser.setPermission", L"{\"permission\":{\"name\":\"fullscreen\",\"allowWithoutGesture\":true},\"setting\":\"granted\"}",
+                        new Cb<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler, HRESULT, LPCWSTR>([](HRESULT hr, LPCWSTR) -> HRESULT { if (FAILED(hr)) logs("browser: fullscreen permission failed"); return S_OK; }));
                     for (auto& e : g_perm) if (e.t == L"allow" && e.u.rfind(L"microphone ", 0) == 0) mic_state(e.u.substr(11), true, [] {});
                     create_ui(nullptr, RECT{0, BAR, W, H}, &g_menuc, &g_menu, [] {
-                        create_tab(L"");
-                        logs("browser: webview ready");
+                        create_ui(KB_HTML, RECT{0, H + 50, W, H + 50 + KB}, &g_kbc, &g_kb, [] { g_kbc->put_IsVisible(TRUE); });
+                        auto old = std::make_shared<std::vector<Entry>>();
+                        load_list(L"tabs.tsv", *old);
+                        if (old->empty() || (*old)[0].u != L"tab") *old = {{L"tab", L"0"}};
+                        load_ubo([old] { restore_tabs(old, 1); logs("browser: webview ready"); });
                     });
                 });
                 return S_OK;
@@ -1553,14 +2072,26 @@ static DWORD WINAPI ui_thread(void*) {
         if (!msg.hwnd && msg.message == WM_CAM_SOUND) { send_sound(); continue; }
         if (msg.message == WM_TIMER && msg.hwnd == g_win) {
             FILETIME now = stamp(ipc);
-            if (CompareFileTime(&now, &last) != 0) { last = now; read_ipc(ipc, false); }
+            if (CompareFileTime(&now, &last) != 0) { if (read_ipc(ipc, false)) last = now; }
             media_tick();
             tab_sound();
+            close_byes();
+            if (g_ubo_done || (g_ubo_then && GetTickCount64() - g_ubo_at > 8000)) {
+                if (!g_ubo_done) logs("browser: ad filters did not answer");
+                auto then = std::move(g_ubo_then); g_ubo_then = nullptr; g_ubo_done = false; release(g_uboc, g_ubov); if (then) then();
+            }
+            if (static ULONGLONG at; GetTickCount64() - at > 1000) { at = GetTickCount64(); save_tabs(); }
             DWORD pid = 0; GetWindowThreadProcessId(GetForegroundWindow(), &pid);
-            if (g_on && pid == GetCurrentProcessId()) poll_typing();
+            const bool front = g_on && pid == GetCurrentProcessId();
+            g_mouse.listen(front); g_mouse.hold(front, setting(L"look", L"on") == L"on");
+            if (int h = front ? 0 : Mouse::hid.exchange(0)) logs(("browser: kept V from the game (" + std::to_string(h) + ")").c_str());  // see mouse.h
+            if (int x = g_mouse.x.exchange(0), y = g_mouse.y.exchange(0), w = g_mouse.wheel.exchange(0); front && (x || y || w))
+                emit("browser_mouse", ("{\"x\":" + std::to_string(x) + ",\"y\":" + std::to_string(y) + ",\"wheel\":" + std::to_string(w) + "}").c_str());
+            if (front) poll_typing();
             else { g_rep.stop(); g_keys_known = false; }  // phone closed or another window in front
             if (g_on) {
-                capture_bar();
+                capture_strip(g_barpic, g_bar);
+                if (g_kb_open) capture_strip(g_kbpic, g_kb);
                 capture_page();  // ponytail: JPEG files at up to ~24 fps; a shared GPU texture if it must be video-smooth
             }
             continue;
@@ -1568,14 +2099,25 @@ static DWORD WINAPI ui_thread(void*) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    g_camera.stop(); g_sound.stop();
+    g_restored = false;
+    g_mouse.listen(false); g_mouse.hold(false, false); g_camera.stop(); g_sound.stop();
     for (Tab* t : g_tabs) { page_gone(t, nullptr, false); release(t->c, t->v); delete t; }
     g_tabs.clear();
+    g_active = 0; g_menu_open = g_sub = g_picking = false; g_focus = g_last_view = g_pick.v = nullptr;
+    g_cap_page = g_barpic.cap = g_kbpic.cap = 0; g_barpic.done = g_kbpic.done = 0; g_kb_open = false; g_kb_layout = nullptr; g_last_hash = 0;
     release(g_menuc, g_menu);
+    release(g_kbc, g_kb);
     release(g_barc, g_bar);
+    release(g_uboc, g_ubov); g_ubo_then = nullptr; g_ubo_done = false;
+    if (g_ubo) { g_ubo->Release(); g_ubo = nullptr; }
     if (g_env) { g_env->Release(); g_env = nullptr; }
     DestroyWindow(g_win); g_win = nullptr;
     UnregisterClassW(L"vise_browser", inst);
+}
+
+static DWORD WINAPI ui_thread(void*) {
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    do { g_again = false; Sleep(g_rest); g_rest = 0; session(); } while (g_again);  // g_rest: holding on to a WebView2 engine keeps it alive
     CoUninitialize();
     return 0;
 }
@@ -1585,7 +2127,7 @@ extern "C" __declspec(dllexport) vise_status vise_plugin_init(const vise_host_ap
     if (host->abi_major != 1) return 2;
     if (g_host) return 4;
     info->size = sizeof *info; info->abi_major = 1; info->abi_minor = 1;
-    info->name = {"browser", 7}; info->version = {"0.9.6", 5}; info->author = {"claude", 6};
+    info->name = {"browser", 7}; info->version = {VERSION, sizeof VERSION - 1}; info->author = {"claude", 6};
     g_host = host;
     wchar_t p[MAX_PATH];
     HMODULE core = GetModuleHandleW(L"vise_core.dll");
