@@ -1,5 +1,5 @@
 --!strict
--- Real Web Browser 0.9.8: a real web browser on the in-game phone. Needs plugins\browser.asi of the same version.
+-- Real Web Browser 0.9.9: a real web browser on the in-game phone. Needs plugins\browser.asi of the same version.
 -- The plugin renders the address bar (690x120) and the page or menu below it (690x1086) into
 -- scripts/browser/bar_<n>.jpg and frame_<n>.jpg (on-screen keyboard: kb_<n>.jpg). This script shows the newest of each on the
 -- handset screen and sends input back through vise.storage key "ipc" (scripts/.data/browser.json),
@@ -7,7 +7,7 @@
 --
 -- Controls: cursor = left stick / D-pad / arrows (speeds up while held), click = A / Enter,
 -- select text = hold A and move, scroll = right stick / PgUp PgDn, zoom = LB / RB,
--- back = B / Backspace (outside text fields), menu (tabs, bookmarks, history) = Y (tap) / Home,
+-- back = B / Backspace (outside text fields), menu (tabs, bookmarks, history) = Y (tap; in a car: get out) / Home,
 -- on-screen keyboard = X (opens by itself when A is pressed on a text field; D-pad = key to key), reload = F5, close = hold B / End, put the phone away and keep the browser running = hold Y (pad or keyboard). Typing and Ctrl shortcuts are handled by the plugin; while you type, the
 -- arrows move the text cursor (plugin event "browser_keys") until Up / Down leaves the field.
 --
@@ -58,6 +58,15 @@ local no_look = true
 local LOOK = {}
 for _, name in { "LOOK_LR", "LOOK_UD", "LOOK_LEFT_ONLY", "LOOK_RIGHT_ONLY", "LOOK_UP_ONLY", "LOOK_DOWN_ONLY", "VEH_LOOK_LR", "VEH_LOOK_UD" } do
     table.insert(LOOK, vise.joaat("INPUT_" .. name))
+end
+-- While a text field has the focus (plugin event "browser_keys", bit 8) or the on-screen keyboard is open, the keys type
+-- and the stick picks keys: then the whole control table is blocked (ACTIONS below plus these), else W walks, P pauses and so on.
+-- Esc / Start (FRONTEND_PAUSE) still pause.
+local TYPING = {}
+for _, name in { "MOVE_LR", "MOVE_UD", "MOVE_UP_ONLY", "MOVE_DOWN_ONLY", "MOVE_LEFT_ONLY", "MOVE_RIGHT_ONLY",
+    "VEH_MOVE_LR", "VEH_MOVE_UD", "VEH_MOVE_UP_ONLY", "VEH_MOVE_DOWN_ONLY", "VEH_MOVE_LEFT_ONLY", "VEH_MOVE_RIGHT_ONLY",
+    "VEH_ACCELERATE", "VEH_BRAKE", "FRONTEND_PAUSE_ALTERNATE" } do
+    table.insert(TYPING, vise.joaat("INPUT_" .. name))
 end
 local cam: { at: number?, sum: number } = { at = nil, sum = 0 } -- how far the camera turned while the mouse moved; logged at closing
 
@@ -181,7 +190,7 @@ local MOUSE, NOTCH = 1.6, 160 -- picture px per mouse px (about as fast as on th
 local mouse = { x = 0, y = 0, wheel = 0, at = -1 }
 local aim: any = nil
 local swipe_dir, swipe_at = 0, 0 -- right stick as a swipe (reels, Shorts): one per push, repeats while held
-local text_arrows = 0 -- arrow keys the text field uses: 1 = left and right, 2 = up, 4 = down
+local text_arrows = 0 -- arrow keys the text field uses: 1 = left and right, 2 = up, 4 = down; 8 = a text field has the focus
 local arrow_moves: { [string]: boolean } = {} -- held arrow keys: does it move the phone cursor? Decided when pressed
 
 -- IPC state written to storage
@@ -865,6 +874,15 @@ local function eye_tick(dt: number, fresh: boolean): boolean
     return true
 end
 
+-- In a car a tap on Y gets out, as without the phone (the phone keeps the game's own Y from doing it). Not yet confirmed in game.
+local function leave_car(): boolean
+    local ped = native("PLAYER::PLAYER_PED_ID", "->h")
+    if native("PED::IS_PED_IN_ANY_VEHICLE", "h,b->b", ped, false) ~= true then return false end
+    native("TASK::TASK_LEAVE_ANY_VEHICLE", "h,i32,i32->", ped, 0, 0)
+    log("tap on Y: getting out of the car")
+    return true
+end
+
 local function read_input(dt: number)
     local mouse_x, mouse_y, wheel = mouse.x * MOUSE, mouse.y * MOUSE, mouse.wheel / 120
     mouse.x, mouse.y, mouse.wheel = 0, 0, 0
@@ -965,7 +983,7 @@ local function read_input(dt: number)
             return close("hold Y")
         end
     else
-        if y_pad and y_held > 0 and y_held < 0.5 then send("home") end
+        if y_pad and y_held > 0 and y_held < 0.5 and not leave_car() then send("home") end
         y_held, y_pad = 0, false
     end
     -- B: tap = back, hold = close
@@ -1023,6 +1041,11 @@ local function tick(dt: number)
     end
     if open and still and not eye.on then
         for _, c in WALK do native("PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 0, c, false) end
+    end
+    if open and not eye.on and (bit32.band(text_arrows, 8) ~= 0 or board.open) then
+        for _, list in { ACTIONS, TYPING } do
+            for _, c in list do native("PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 0, c, false) end
+        end
     end
     if open and (eye.on or t - eye.at < 0.5) then -- a little longer: the button that ended it is still down
         local clock = vise.time.clock()

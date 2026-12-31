@@ -15,7 +15,7 @@
 // Virtual webcam: camera.h (sources) + CAM_JS (page side) + the "camera and microphone" section below.
 //   browser_data\media.tsv = menu choices, permissions.tsv = "<kind> <origin>" -> allow / block.
 //   Luau -> plugin: ipc "cam" (phone's Camera app is open). Plugin -> Luau: event "browser_live" {cam, mic}.
-// Arrow keys move the text cursor while typing and the phone cursor otherwise: event "browser_keys" {arrows}.
+// Arrow keys move the text cursor while typing and the phone cursor otherwise: event "browser_keys" {arrows} (+8 while a text field has the focus).
 #include <windows.h>
 #include <shlwapi.h>
 #include <stdint.h>
@@ -38,6 +38,7 @@
 #include "key_repeat.h"
 #include "mouse.h"
 #include "phone_tile.h"
+#include "roll_dir.h"
 
 extern "C" {
 typedef struct { const char* ptr; size_t len; } vise_sv;
@@ -84,7 +85,7 @@ static KeyRepeat g_rep;  // not for Y: holding it leaves the phone
 static std::vector<Entry> g_bm, g_hist;
 static std::wstring g_root, g_data;  // runner dir / browser_data dir, both end with '\'
 static Mouse g_mouse;
-#define VERSION "0.9.8"
+#define VERSION "0.9.9"
 // version.txt in the repository holds the newest version without dots (0.9.7 = 97); the bar asks for it at every start.
 static constexpr int version_number() { int n = 0; for (char c : VERSION) if (c >= '0' && c <= '9') n = n * 10 + c - '0'; return n; }
 static bool g_news;  // there is a newer one: the hub says so
@@ -782,11 +783,10 @@ static void load_roll() {
         do if (fd.cFileName[0] != L'.') fn(fd); while (FindNextFileW(h, &fd));
         FindClose(h);
     };
-    wchar_t base[MAX_PATH] = {};
-    // ponytail: test folder or VODKA's default folder; other runners keep photos elsewhere and show an empty roll
-    if (!GetEnvironmentVariableW(L"BROWSER_ROLL_DIR", base, MAX_PATH)) ExpandEnvironmentStringsW(L"%APPDATA%\\app.skuza.vodka\\data", base, MAX_PATH);
-    std::wstring root = std::wstring(base) + L"\\";
-    each(root + L"*", [&](const WIN32_FIND_DATAW& t) {
+    std::wstring root = roll_dir(L"BROWSER_ROLL_DIR");
+    if (root.empty()) logs("browser: no phone photos found in this runner's folders");
+    root += L"\\";
+    if (root.size() > 1) each(root + L"*", [&](const WIN32_FIND_DATAW& t) {
         if (!(t.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return;
         std::wstring from = root + t.cFileName + L"\\storage\\";
         each(from + L"GA8*", [&](const WIN32_FIND_DATAW& p) {
@@ -2120,7 +2120,7 @@ static void poll_typing() {
                 int end = n / 8 - 1;  // see __vb.kb
                 if (Tab* t = active_tab(); end >= 100000) end = t && v == t->v && t->field ? end - 100000 + t->field_end : -1;
                 const ULONGLONG now = GetTickCount64();
-                set_arrows(n & 7);
+                set_arrows((n & 7) | (end >= 0 ? 8 : 0));  // 8: a text field has the focus, Luau blocks the game's keys
                 if (end >= 0 ? g_kb_open || (g_pad && now < g_kb_may) : g_kb_manual) {
                     Tab* t = active_tab();
                     double z = v == g_menu || !t ? ZOOM : t->zoom;
@@ -2277,6 +2277,8 @@ static uint64_t on_read(void* queue, uint32_t channel, uint32_t* out) {
     return r;
 }
 static void hook_tile(const vise_host_api_v1* host) {
+    // VISE 1.2 no longer loses presses (its fix 60b3893), and LMB checks the game's code while it starts, so leave that alone there.
+    if (host->abi_minor >= 11) { logs("browser: phone tile presses: left to VISE"); return; }
     struct Hook { uint32_t size, flags; uint64_t rva; void* detour; void** original; const uint8_t* expected; uint32_t expected_len, reserved; };
     typedef vise_status (*reg_fn)(void*, const Hook*, uint64_t*);
     const size_t REGISTER = 0xD8;  // ABI 1.6

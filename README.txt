@@ -1,4 +1,4 @@
-REAL WEB BROWSER 0.9.8 for GTA VI (single player, VISE script + plugin)
+REAL WEB BROWSER 0.9.9 for GTA VI (single player, VISE script + plugin)
 =======================================================================
 
 A real web browser as an app on the in-game phone. Search, watch videos, read,
@@ -8,7 +8,8 @@ type and use tabs while you walk or drive.
 YOU NEED
 --------
 - Game build 1.0.2.1 in a runner that VISE supports
-- VISE, installed and working. Tested with VISE 1.1.0.
+- VISE 1.1.0 or newer, installed and working. 1.2.2 or newer is recommended, and
+  needed with Darner and Larp More Better (LMB).
 - Microsoft Edge WebView2 Runtime. Windows 11 already has it.
 - An internet connection
 
@@ -37,7 +38,8 @@ Zoom                LB, RB / Ctrl and + -
 Back                B / Backspace (outside text fields) / right mouse button;
                     on the start page it closes the browser
 Menu                Y (tap) / Home (tabs, bookmarks, and pages for history,
-                    camera and sound, permissions, controls)
+                    camera and sound, permissions, controls).
+                    In a car a tap on Y gets you out instead.
 Reload              F5
 New / close tab     Ctrl+T / Ctrl+W
 Reopen closed tab   Ctrl+Shift+T / menu
@@ -51,6 +53,8 @@ Click a text field and type on your keyboard. Hold a key to repeat it.
 With a controller a keyboard opens on the phone, with the letters of your Windows
 keyboard: D-pad or stick = from key to key, A = type (hold to repeat), B or X = close.
 X also opens it, for text fields where it does not come by itself.
+While you type (or the phone keyboard is open) the game ignores your keys and
+the stick: no walking, driving or pause menu by accident. Esc / Start still pause.
 
 
 TABS, MESSAGES AND DOWNLOADS
@@ -99,7 +103,8 @@ With the phone's Camera app open the website gets that picture instead. Leave th
 camera and the browser comes back.
 
 Uploads: when a website asks for a file, your phone's camera roll opens. Tap a
-photo to send it. (VODKA runner; other runners may show an empty roll.)
+photo to send it. (Made and tested with VODKA. The photos of LMB, Darner and
+other runners are looked for in their own data folders.)
 "Take photo" there opens the phone's camera on the whole screen. Walk and look
 around as usual (mouse or right stick), also up and down.
   Photo  A / left click      Video  Y / V (again = stop)
