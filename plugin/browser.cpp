@@ -260,7 +260,7 @@ body::-webkit-scrollbar{width:4px}body::-webkit-scrollbar-thumb{background:#5a64
 <p class=help>Used the next time a website turns its camera or microphone on.</p></section>
 <section id=perms hidden><div id=pe></div></section>
 <section id=past hidden><h2 class=hd><span></span><button class=new id=dh>Delete all</button></h2><div id=hi></div></section>
-<section id=keys hidden><div id=st class=row><span>Stand still while browsing</span><b class=sw></b></div><div id=lk class=row><span>Don't look around</span><b class=sw></b></div><div id=ct></div></section>
+<section id=keys hidden><div id=st class=row><span>Stand still while browsing</span><b class=sw></b></div><div id=lk class=row><span>Don't look around</span><b class=sw></b></div><div id=gk class=row><span>Keyboard plays the page (browser games)</span><b class=sw></b></div><div id=ct></div></section>
 <script>%GO%
 const D=%DATA%;
 // Sub pages; the plugin has to know when one is open, because Back then returns to the hub.
@@ -300,6 +300,7 @@ function scheme(pad){ct.replaceChildren();for(const k of KEYS){const x=k[pad?1:2
 scheme(D.pad);
 st.classList.toggle('yes',!!D.still);st.onclick=()=>{st.classList.toggle('yes');P('still')};
 lk.classList.toggle('yes',!!D.look);lk.onclick=()=>{lk.classList.toggle('yes');P('look')};
+gk.classList.toggle('yes',!!D.gk);gk.onclick=()=>{gk.classList.toggle('yes');P('gamekeys')};
 D.hist.forEach(h=>{const r=el('div','row','',()=>P('go\t'+h[1]));r.append(el('span','',h[0]||h[1]));hi.append(r)});
 nv.hidden=!D.news;
 if(D.list)page('tabs');
@@ -629,8 +630,11 @@ static void emit(std::string_view name, const char* json) {
 }
 
 static int g_arrows;                 // arrow keys that move the text cursor (bits of __vb.ca)
+static bool g_field;                 // a text field has the focus
+static bool game_keys();             // Menu > Controls > "Keyboard plays the page"
 static ULONGLONG g_arrows_check;     // when to ask the page again (0 = no need)
 static void set_arrows(int bits, bool force = false) {
+    if (game_keys() && !g_field) bits = 31;  // 16 = keyboard plays the page: all arrows and Enter go to it, Luau blocks the game's keys
     if (bits == g_arrows && !force) return;
     g_arrows = bits;
     char j[30]; sprintf_s(j, "{\"arrows\":%d}", bits);
@@ -668,7 +672,7 @@ static void kb_show(bool open, int pan, bool force = false) {
     g_kb_open = open; g_kb_pan = open ? pan : 0;
     kb_emit();
 }
-static void end_typing() { g_rep.stop(); g_arrows_check = 0; set_arrows(0); }
+static void end_typing() { g_rep.stop(); g_arrows_check = 0; g_field = false; set_arrows(0); }
 static void set_focus(ICoreWebView2* v) {
     end_typing();
     if (g_focus == g_bar && v != g_bar) { js(g_bar, L"u.blur()"); bar_changed(); }  // every view believes it has the focus
@@ -710,6 +714,7 @@ static void show_views() {
 
 static std::vector<Entry> g_perm, g_media;  // permissions.tsv / media.tsv
 static std::wstring setting(const wchar_t* k, const wchar_t* def) { int i = find_entry(g_media, k); return i < 0 ? def : g_media[i].t; }
+static bool game_keys() { return setting(L"gamekeys", L"off") == L"on"; }
 
 // "Stand still while browsing": Luau then blocks walking while the browser is open. Told at every opening, it keeps nothing itself.
 // "Don't look around" (on by default) the same way for the camera.
@@ -757,7 +762,7 @@ static void menu_render(bool list = false) {  // list: open at the page with the
     std::vector<Entry> mics;
     for (auto& m : mic_names()) mics.push_back({L"", m});
     Tab* at = active_tab();
-    std::wstring data = std::wstring(list ? L"{list:1,still:" : L"{still:") + (setting(L"still", L"off") == L"on" ? L"1" : L"0") + L",look:" + (setting(L"look", L"on") == L"on" ? L"1" : L"0") + L",news:" + (g_news ? L"1" : L"0") + L",desk:" + (at && at->want_desktop ? L"1" : L"0") + L",ads:" + (setting(L"ads", L"block") == L"block" ? L"1" : L"0") + L",closed:" + (g_closed.empty() || g_tabs.size() >= MAX_TABS ? L"0" : L"1") + L",pad:" + std::to_wstring(g_pad) + L",active:" + std::to_wstring(g_active) + L",tabs:" + pairs(tabs, MAX_TABS) +
+    std::wstring data = std::wstring(list ? L"{list:1,still:" : L"{still:") + (setting(L"still", L"off") == L"on" ? L"1" : L"0") + L",look:" + (setting(L"look", L"on") == L"on" ? L"1" : L"0") + L",gk:" + (game_keys() ? L"1" : L"0") + L",news:" + (g_news ? L"1" : L"0") + L",desk:" + (at && at->want_desktop ? L"1" : L"0") + L",ads:" + (setting(L"ads", L"block") == L"block" ? L"1" : L"0") + L",closed:" + (g_closed.empty() || g_tabs.size() >= MAX_TABS ? L"0" : L"1") + L",pad:" + std::to_wstring(g_pad) + L",active:" + std::to_wstring(g_active) + L",tabs:" + pairs(tabs, MAX_TABS) +
                         L",cam:" + js_str(setting(L"cam", L"phone")) + L",vid:" + js_str(setting(L"vid", L"high")) + L",scr:" + js_str(setting(L"scr", L"game")) + L",aud:" + js_str(setting(L"aud", L"site")) +
                         L",mics:" + pairs(mics, 12) + L",perms:" + pairs(g_perm, 60) + L",bm:" + pairs(g_bm, 40) + L",hist:" + pairs(g_hist, 30) + L"}";
     std::wstring html = repl(repl(MENU_HTML, L"%GO%", GO_JS), L"%DATA%", data);
@@ -1516,11 +1521,12 @@ static void on_ui_msg(const std::wstring& m) {  // from the bar and the menu pag
         if (!u.empty()) t->v->Navigate(u.c_str());  // a new navigation, so user_agent() sees it; behind the hub, which stays
     } else if (cmd == L"turn") {
         turn();
-    } else if (cmd == L"still" || cmd == L"look") {
+    } else if (cmd == L"still" || cmd == L"look" || cmd == L"gamekeys") {
         int i = find_entry(g_media, cmd); const wchar_t* now = setting(cmd.c_str(), cmd == L"look" ? L"on" : L"off") == L"on" ? L"off" : L"on";
         if (i < 0) g_media.push_back({cmd, now}); else g_media[i].t = now;
         save_list(L"media.tsv", g_media);
         send_still();
+        set_arrows(game_keys() ? 31 : 0, true);
     } else if (cmd == L"ads") {
         int i = find_entry(g_media, L"ads"); const wchar_t* now = setting(L"ads", L"block") == L"block" ? L"show" : L"block";
         if (i < 0) g_media.push_back({L"ads", now}); else g_media[i].t = now;
@@ -2059,6 +2065,31 @@ static void type_key(int vk, const std::wstring& text, bool repeat) {
     g_arrows_check = GetTickCount64() + 50;
 }
 
+// "Keyboard plays the page": outside text fields every key goes to the open tab as a real key held down / let go
+// (arrows, WASD, space... for browser games). Home, End and F5 stay the browser's; Ctrl shortcuts too.
+static bool g_game_down[256];
+static void game_key(int vk, bool down) {
+    wchar_t key[16] = {}, code[24] = {};
+    if (vk >= 'A' && vk <= 'Z') { swprintf(key, 16, L"%c", vk + 32); swprintf(code, 24, L"Key%c", vk); }
+    else if (vk >= '0' && vk <= '9') { swprintf(key, 16, L"%c", vk); swprintf(code, 24, L"Digit%c", vk); }
+    else {
+        struct { int vk; const wchar_t *k, *c; } names[] = {
+            {VK_LEFT, L"ArrowLeft", L"ArrowLeft"}, {VK_RIGHT, L"ArrowRight", L"ArrowRight"}, {VK_UP, L"ArrowUp", L"ArrowUp"}, {VK_DOWN, L"ArrowDown", L"ArrowDown"},
+            {VK_SPACE, L" ", L"Space"}, {VK_RETURN, L"Enter", L"Enter"}, {VK_ESCAPE, L"Escape", L"Escape"}, {VK_TAB, L"Tab", L"Tab"}, {VK_BACK, L"Backspace", L"Backspace"},
+            {VK_LSHIFT, L"Shift", L"ShiftLeft"}, {VK_RSHIFT, L"Shift", L"ShiftRight"}, {VK_LCONTROL, L"Control", L"ControlLeft"}, {VK_RCONTROL, L"Control", L"ControlRight"},
+            {VK_LMENU, L"Alt", L"AltLeft"}};
+        for (auto& n : names) if (n.vk == vk) { wcscpy_s(key, n.k); wcscpy_s(code, n.c); }
+        if (!key[0]) return;
+    }
+    Tab* t = active_tab();
+    if (!t || (down && g_menu_open)) return;
+    g_game_down[vk] = down;
+    wchar_t b[200];
+    swprintf(b, 200, L"{\"type\":\"%s\",\"key\":\"%s\",\"code\":\"%s\",\"windowsVirtualKeyCode\":%d}", down ? L"rawKeyDown" : L"keyUp", key, code, vk);
+    cdp(t->v, L"Input.dispatchKeyEvent", b);
+}
+static void game_keys_up() { for (int vk = 0; vk < 256; vk++) if (g_game_down[vk]) game_key(vk, false); }
+
 static bool g_keys_known;  // false: keys that are down now were pressed for something else (game, other window)
 static void poll_typing() {
     static bool down[256];
@@ -2076,7 +2107,14 @@ static void poll_typing() {
         bool text = vk == VK_SPACE || (vk >= '0' && vk <= '9') || (vk >= 'A' && vk <= 'Z') ||
                     (vk >= VK_NUMPAD0 && vk <= VK_DIVIDE) || (vk >= VK_OEM_1 && vk <= VK_OEM_102);
         bool d = (GetAsyncKeyState(vk) & 0x8000) != 0, pressed = d && !down[vk] && g_keys_known;
+        const bool changed = d != down[vk];
         down[vk] = d;
+        if (!d && g_game_down[vk]) { game_key(vk, false); continue; }
+        if (changed && d && g_keys_known && game_keys() && !g_field && !ctrl && vk != VK_HOME && vk != VK_END && vk != VK_F5) {
+            if (vk <= VK_F12) use_pad(false);
+            if (vk != VK_SHIFT && vk != VK_CONTROL && vk != VK_MENU) game_key(vk, true);
+            continue;
+        }
         if (!pressed) continue;
         if (vk <= VK_F12) use_pad(false);  // higher codes include VK_GAMEPAD_*
         if (!text && !key_name(vk)) continue;
@@ -2120,6 +2158,7 @@ static void poll_typing() {
                 int end = n / 8 - 1;  // see __vb.kb
                 if (Tab* t = active_tab(); end >= 100000) end = t && v == t->v && t->field ? end - 100000 + t->field_end : -1;
                 const ULONGLONG now = GetTickCount64();
+                g_field = end >= 0;
                 set_arrows((n & 7) | (end >= 0 ? 8 : 0));  // 8: a text field has the focus, Luau blocks the game's keys
                 if (end >= 0 ? g_kb_open || (g_pad && now < g_kb_may) : g_kb_manual) {
                     Tab* t = active_tab();
@@ -2233,7 +2272,7 @@ static void session() {  // from start to unload, or to a crash of WebView2
             if (int x = g_mouse.x.exchange(0), y = g_mouse.y.exchange(0), w = g_mouse.wheel.exchange(0); front && (x || y || w))
                 emit("browser_mouse", ("{\"x\":" + std::to_string(x) + ",\"y\":" + std::to_string(y) + ",\"wheel\":" + std::to_string(w) + "}").c_str());
             if (front) poll_typing();
-            else { g_rep.stop(); g_keys_known = false; }  // phone closed or another window in front
+            else { g_rep.stop(); g_keys_known = false; game_keys_up(); }  // phone closed or another window in front
             if (g_on) {
                 capture_strip(g_barpic, g_bar);
                 if (g_kb_open) capture_strip(g_kbpic, g_kb);

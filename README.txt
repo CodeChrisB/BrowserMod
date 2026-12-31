@@ -71,6 +71,10 @@ Menu > Controls > "Stand still while browsing" stops your character from walking
 while the browser is open (off by default). Driving still works.
 "Don't look around" (on by default) keeps the camera where it is, so the mouse and
 the right stick only move and scroll inside the browser.
+"Keyboard plays the page" (off by default) is for games in the browser: outside
+text fields the arrow keys, letters, space, Enter, Shift... go to the page and are
+held as long as you hold them, and your character stays put. Home, End, F5 and
+holding Y still work. The mouse or the stick moves the cursor as usual.
 
 The menu can also ask for the desktop version of a site (this tab only) and turn
 the ad blocker off. It also hides most cookie banners and closes ad popups.

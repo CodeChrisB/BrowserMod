@@ -39,6 +39,7 @@ local BLOCK = {
 for _, name in { "LOOK_BEHIND", "VEH_LOOK_BEHIND",
     -- LB / RB zoom here: no handbrake, weapon wheel or cover meanwhile
     "JUMP", "RELOAD", -- X = on-screen keyboard
+    "ENTER", "VEH_EXIT", -- Y: holding it to leave threw passengers out of the car; a tap in a car gets out on purpose (leave_car)
     "VEH_HANDBRAKE", "VEH_HANDBRAKE_ALT", "SELECT_WEAPON", "QUICK_SELECT_WEAPON", "OPEN_WHEEL_MENU", "COVER",
     -- mouse buttons and wheel
     "ATTACK", "ATTACK2", "AIM", "MELEE_ATTACK_LIGHT", "MELEE_ATTACK_HEAVY", "VEH_ATTACK", "VEH_ATTACK2", "VEH_AIM",
@@ -190,7 +191,7 @@ local MOUSE, NOTCH = 1.6, 160 -- picture px per mouse px (about as fast as on th
 local mouse = { x = 0, y = 0, wheel = 0, at = -1 }
 local aim: any = nil
 local swipe_dir, swipe_at = 0, 0 -- right stick as a swipe (reels, Shorts): one per push, repeats while held
-local text_arrows = 0 -- arrow keys the text field uses: 1 = left and right, 2 = up, 4 = down; 8 = a text field has the focus
+local text_arrows = 0 -- arrow keys the text field uses: 1 = left and right, 2 = up, 4 = down; 8 = a text field has the focus; 16 = "Keyboard plays the page" (Menu > Controls)
 local arrow_moves: { [string]: boolean } = {} -- held arrow keys: does it move the phone cursor? Decided when pressed
 
 -- IPC state written to storage
@@ -965,7 +966,7 @@ local function read_input(dt: number)
         elseif not a_down.skip then send(`click {a_down.x} {a_down.y}{a_down.by}`) end
         a_down = nil
     end
-    if key("RETURN") then send(`enter {px} {py}`) end
+    if key("RETURN") and bit32.band(text_arrows, 16) == 0 then send(`enter {px} {py}`) end -- 16: "Keyboard plays the page" sends it
     if pad("X") then send("kb") end
     if pad("RB") then send("zoom 1") end
     if pad("LB") then send("zoom -1") end
